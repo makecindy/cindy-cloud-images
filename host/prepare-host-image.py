@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import sys
 
@@ -16,6 +17,21 @@ for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.pa
         sys.path.insert(0, str(_dir))
         break
 import ssh_access_gate  # noqa: E402
+
+CHROMIUM_ENTRY = "resources/chromium/chrome"
+INVENTORY = "SHA256SUMS.json"
+
+
+def require_root_protected(root, path):
+    """The userns exception must never attach to a service-writable path."""
+    for part in (path, *path.parents):
+        if not part.is_relative_to(root):
+            break
+        if not part.exists() and not part.is_symlink():
+            continue
+        info = part.lstat()
+        if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise ValueError("Chromium image paths must be root-owned and not writable by the service user")
 
 
 def digest(path):
@@ -27,7 +43,7 @@ def digest(path):
 
 
 def install(release, root, expected, edition, arch):
-    manifest = release / "SHA256SUMS.json"
+    manifest = release / INVENTORY
     if (
         not re.fullmatch(r"[a-f0-9]{64}", expected)
         or manifest.is_symlink()
@@ -35,14 +51,15 @@ def install(release, root, expected, edition, arch):
     ):
         raise ValueError("Release inventory digest mismatch")
     inventory = json.loads(manifest.read_text())
-    required = {"release.json", "cindy-host", "bin/host.mjs", "bin/node"}
-    if not isinstance(inventory, dict) or not required <= inventory.keys():
+    required = {"release.json", "cindy-host", "bin/host.mjs", "bin/node", CHROMIUM_ENTRY}
+    if not isinstance(inventory, dict) or not required <= inventory.keys() or INVENTORY in inventory:
         raise ValueError("Incomplete Host release")
     base = root / "opt/cindy-cloud-host"
     unit = root / "etc/systemd/user/cindy-cloud-host.service"
     for dest in (base, unit):
         if dest.resolve() != dest or not dest.is_relative_to(root):
             raise ValueError("Unexpected link in image root")
+    require_root_protected(root, base)
     base.mkdir(parents=True, exist_ok=True)
     target = base / expected
     with tempfile.TemporaryDirectory(dir=base) as temporary:
@@ -76,10 +93,17 @@ def install(release, root, expected, edition, arch):
             arch,
         ):
             raise ValueError("Host release edition or architecture mismatch")
-        for executable in ("cindy-host", "bin/node"):
+        if metadata.get("chromiumExecutable") != CHROMIUM_ENTRY:
+            raise ValueError("Unsupported Linux Chromium executable path")
+        for executable in ("cindy-host", "bin/node", CHROMIUM_ENTRY):
             if not (stage / executable).stat().st_mode & 0o111:
                 raise ValueError("Host launcher must be executable")
+        (stage / INVENTORY).write_bytes(manifest.read_bytes())
+        if digest(stage / INVENTORY) != expected:
+            raise ValueError("Release inventory digest changed")
+        (stage / INVENTORY).chmod(0o644)
         if target.exists():
+            require_root_protected(root, target)
             paths = list(target.rglob("*"))
             if (
                 target.is_symlink()
@@ -87,7 +111,7 @@ def install(release, root, expected, edition, arch):
                 or {
                     str(path.relative_to(target)) for path in paths if not path.is_dir()
                 }
-                != set(inventory)
+                not in (set(inventory), {*inventory, INVENTORY})
                 or any(
                     not (target / name).is_file() or digest(target / name) != sha
                     for name, sha in inventory.items()
@@ -96,8 +120,29 @@ def install(release, root, expected, edition, arch):
                 raise ValueError(
                     "Installed release does not match the pinned inventory"
                 )
+            for entry in paths:
+                require_root_protected(root, entry)
+            # An earlier offline installer did not copy the inventory. Only
+            # restore it after confirming every existing file against the pin.
+            target_inventory = target / INVENTORY
+            if target_inventory.exists():
+                if digest(target_inventory) != expected:
+                    raise ValueError("Installed release inventory digest mismatch")
+            else:
+                os.rename(stage / INVENTORY, target_inventory)
         else:
             os.rename(stage, target)
+    profile = root / "etc/apparmor.d" / f"cindy-host-chromium-{expected}"
+    require_root_protected(root, profile)
+    # The profile names one verified executable under /opt, never a wildcard
+    # in the Host user's home. AppArmor loads this on the image's own boot.
+    ssh_access_gate.write_file(root, profile, f"""abi <abi/4.0>,
+include <tunables/global>
+
+profile cindy-host-chromium-{expected} /opt/cindy-cloud-host/{expected}/{CHROMIUM_ENTRY} flags=(unconfined) {{
+  userns,
+}}
+""", 0o644)
     script = root / "usr/local/lib/cindy-cloud-host/keyring"
     if script.resolve() != script:
         raise ValueError("Unexpected link in offline host image")
@@ -109,6 +154,8 @@ def install(release, root, expected, edition, arch):
         raise ValueError("Unexpected link in offline host image")
     name_writer.write_bytes(Path(__file__).with_name("set-device-name.py").read_bytes())
     name_writer.chmod(0o755)
+    ssh_access_gate.write_file(root, script.parent / "check-chromium",
+        Path(__file__).with_name("check-host-chromium.sh").read_text(), 0o755)
     ssh_access_gate.write_file(
         root,
         root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf",
@@ -154,16 +201,22 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.root.resolve() == Path("/") or not (args.root / "etc/os-release").is_file():
         parser.error("Supply the mounted offline image root")
+    if os.geteuid() != 0:
+        parser.error("Run as root to install and protect the release and its AppArmor profile")
+    os.umask(0o022)
     tools = (
         "usr/bin/secret-tool",
         "usr/bin/gnome-keyring-daemon",
         "usr/bin/dbus-daemon",
         "usr/bin/openssl",
         "usr/bin/flock",
+        "usr/sbin/apparmor_parser",
     )
-    if any(not (args.root / name).is_file() for name in tools):
+    triplet = {"x64": "x86_64-linux-gnu", "arm64": "aarch64-linux-gnu"}[args.arch]
+    libraries = tuple(f"usr/lib/{triplet}/{name}" for name in ("libasound.so.2", "libgbm.so.1"))
+    if any(not (args.root / name).is_file() for name in (*tools, *libraries)):
         parser.error(
-            "Preinstall libsecret-tools, gnome-keyring, dbus-user-session, openssl and util-linux in the builder"
+            "Run host/install-host-dependencies.sh on the Ubuntu 24.04 image builder first"
         )
     install(
         args.release.resolve(),

@@ -77,7 +77,7 @@ sudo bash desktop/install-desktop.sh --prepare-image "$DEB_SHA256" "$DESKTOP_DEB
 
 ## 制作 Host 镜像
 
-在干净的基础镜像里安装 `dbus-user-session`、`gnome-keyring`、`libsecret-tools`、`openssl` 和 `util-linux`。关闭构建机，把系统盘挂载到另一台 Linux 机器上。把 `IMAGE_ROOT` 设为挂载点，`HOST_RELEASE` 设为解压后的发行包目录，`INVENTORY_SHA256` 设为其中 `SHA256SUMS.json` 的摘要。版本（`cn` 或 `global`）和架构（`x64` 或 `arm64`）要与发行包一致。
+在干净的 Ubuntu 24.04 构建机上运行 `sudo sh host/install-host-dependencies.sh`，安装密钥环、AppArmor 和 Chromium 运行库。关闭构建机，把系统盘挂载到另一台 Linux 机器上。把 `IMAGE_ROOT` 设为挂载点，`HOST_RELEASE` 设为解压后的发行包目录，`INVENTORY_SHA256` 设为其中 `SHA256SUMS.json` 的摘要。版本（`cn` 或 `global`）和架构（`x64` 或 `arm64`）要与发行包一致。
 
 ```sh
 sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \

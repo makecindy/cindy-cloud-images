@@ -83,7 +83,7 @@ Run the installer from a checkout so it can read [the XFCE defaults and wallpape
 
 ## Prepare a Host image
 
-Install `dbus-user-session`, `gnome-keyring`, `libsecret-tools`, `openssl` and `util-linux` in the clean base image. Shut down the builder and mount its system disk on a separate Linux machine. Set `IMAGE_ROOT` to that mount, `HOST_RELEASE` to the unpacked release directory, and `INVENTORY_SHA256` to the digest of its `SHA256SUMS.json`. Match the edition (`cn` or `global`) and architecture (`x64` or `arm64`) to the release.
+On the clean Ubuntu 24.04 builder, run `sudo sh host/install-host-dependencies.sh` to install the keyring, AppArmor and Chromium runtime libraries. Shut down the builder and mount its system disk on a separate Linux machine. Set `IMAGE_ROOT` to that mount, `HOST_RELEASE` to the unpacked release directory, and `INVENTORY_SHA256` to the digest of its `SHA256SUMS.json`. Match the edition (`cn` or `global`) and architecture (`x64` or `arm64`) to the release.
 
 ```sh
 sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
@@ -91,7 +91,9 @@ sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
   --edition global --arch x64
 ```
 
-The installer verifies the inventory and every listed file before installing the release and its service. The deployment bootstrap enables `cindy-cloud-host.service` for the guest after provisioning its enrollment material.
+The installer verifies the inventory and every listed file. It installs a root-owned release under `/opt/cindy-cloud-host/<inventory SHA-256>/` and an AppArmor profile for the exact Chromium executable in that release. A profile for a service-writable directory would give a replacement executable the same user namespace exception.
+
+Before publishing the image, boot a disposable clone and run `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "$INVENTORY_SHA256"`. The check requires complete dynamic linkage, a sandboxed render of `about:blank` and the global AppArmor user namespace restriction enabled. See the [upgrade procedure](docs/cindy-readiness.md#host-chromium) for ordering and rollback. The deployment bootstrap enables `cindy-cloud-host.service` after provisioning enrollment material.
 
 The provisioner passes the name chosen when the machine was created to the deployment bootstrap. **Before enabling the Host user service** on the new machine, run:
 
