@@ -193,6 +193,7 @@ Run `make test` with Bash, Make, Python 3.9+ and Node.js 20+ on a development ma
 - [Cindy readiness checklist](docs/cindy-readiness.md) (Chinese): what each image prepares, who grants which permission, and the first-boot acceptance steps.
 - [Builder maintenance](docs/builder-maintenance.md) (Chinese): the shared image builder, its identity, renewal checks and regional publication.
 - [Desktop appearance](desktop/appearance/README.md): the wallpaper, theme and panel defaults.
+- [Contributing](CONTRIBUTING.md): what belongs here, how to check a change, and how to sign commits (DCO).
 
 ## Publication
 

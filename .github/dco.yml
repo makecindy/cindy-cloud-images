@@ -1,0 +1,14 @@
+# DCO App configuration (github.com/apps/dco). Only the copy on the default branch takes effect.
+#
+# Allow remediation commits: a contributor can push a follow-up commit whose message
+# signs off an earlier commit in a fixed format, instead of rewriting history and
+# force-pushing (which marks existing review comments outdated). The format is in
+# CONTRIBUTING.md / CONTRIBUTING.zh-CN.md, section "Sign your commits (DCO)".
+# thirdParty depends on individual, so both are enabled.
+allowRemediationCommits:
+  individual: true
+  thirdParty: true
+# require.members is deliberately left at its default. Setting it to false would skip
+# commits by organization members that carry a GPG signature; this repository does not
+# require GPG signing, so the switch would either do nothing or leave a gap in the
+# provenance record for internal commits.
