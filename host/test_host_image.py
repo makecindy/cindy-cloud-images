@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 import importlib.util
 import json
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "host_image", Path(__file__).with_name("prepare-host-image.py")
@@ -12,7 +13,21 @@ spec.loader.exec_module(image)
 
 
 class HostImageTest(unittest.TestCase):
-    def test_verified_release_is_inert_and_repeatable(self):
+    def test_rejects_a_writable_or_linked_chromium_path(self):
+        with TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            browser = root / "chrome"
+            browser.touch()
+            browser.chmod(0o666)
+            with self.assertRaisesRegex(ValueError, "root-owned and not writable"):
+                image.require_root_protected(root, browser)
+            browser.unlink()
+            browser.symlink_to(root / "outside")
+            with self.assertRaisesRegex(ValueError, "root-owned and not writable"):
+                image.require_root_protected(root, browser)
+
+    @patch.object(image, "require_root_protected")
+    def test_verified_release_is_inert_and_repeatable(self, _ownership):
         with TemporaryDirectory() as work:
             root, release = (
                 Path(work).resolve() / "root",
@@ -20,9 +35,11 @@ class HostImageTest(unittest.TestCase):
             )
             (release / "bin").mkdir(parents=True)
             (release / "release.json").write_text(
-                json.dumps(dict(region="cn", platform="linux", arch="x64"))
+                json.dumps(dict(region="cn", platform="linux", arch="x64",
+                                chromiumExecutable="resources/chromium/chrome"))
             )
-            for name in ("cindy-host", "bin/node", "bin/host.mjs"):
+            (release / image.CHROMIUM_ENTRY).parent.mkdir(parents=True)
+            for name in ("cindy-host", "bin/node", "bin/host.mjs", image.CHROMIUM_ENTRY):
                 (release / name).write_text("exit 37")
                 (release / name).chmod(0o755)
             files = {
@@ -37,6 +54,16 @@ class HostImageTest(unittest.TestCase):
                 image.install(release, root, pin, "global", "x64")
             for _ in range(2):
                 image.install(release, root, pin, "cn", "x64")
+            installed = root / "opt/cindy-cloud-host" / pin
+            self.assertEqual(image.digest(installed / "SHA256SUMS.json"), pin)
+            profile = root / "etc/apparmor.d" / f"cindy-host-chromium-{pin}"
+            self.assertIn(f" /opt/cindy-cloud-host/{pin}/resources/chromium/chrome flags=(unconfined)", profile.read_text())
+            self.assertIn("  userns,", profile.read_text())
+            self.assertNotIn("*", profile.read_text())
+            (installed / "SHA256SUMS.json").unlink()
+            image.install(release, root, pin, "cn", "x64")
+            self.assertEqual(image.digest(installed / "SHA256SUMS.json"), pin)
+            self.assertTrue((root / "usr/local/lib/cindy-cloud-host/check-chromium").stat().st_mode & 0o111)
             self.assertIn(
                 pin, (root / "etc/systemd/user/cindy-cloud-host.service").read_text()
             )
