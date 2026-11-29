@@ -33,3 +33,4 @@
 - 每个提交都带与 author 或 committer 一致的 DCO 签名（`git commit -s`）。漏签时**追加补签提交**（remediation commit，格式见 [贡献指南](CONTRIBUTING.zh-CN.md#提交签名dco)），不要为补签改写历史。
 - 不强推 `main`。改写已推送分支的历史（含 `--force-with-lease`）需要用户针对该分支的明确同意。
 - DCO 配置在 [`.github/dco.yml`](.github/dco.yml)，只有默认分支上的那份生效。
+- GitHub 上的 `main-pr-first` 规则集保护 `main`：不能删除、不能强推，必须经 PR 合并，评审讨论须全部解决，`DCO` 与 `check`（`make test`）两项检查必须通过；目前不要求他人批准。合并后自动删除分支。调整这些设置先问用户，并同步更新本节和贡献指南。
