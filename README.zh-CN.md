@@ -108,7 +108,7 @@ sudo bash desktop/install-desktop.sh --prepare-image "$CN_SHA256" "$GLOBAL_SHA25
 
 ## 制作 Host 镜像
 
-在干净的基础镜像里安装 `dbus-user-session`、`gnome-keyring`、`libsecret-tools`、`openssl`、`util-linux` 和 `python3`。关闭构建机，把系统盘挂载到另一台 Linux 机器上。把 `IMAGE_ROOT` 设为挂载点，`CN_RELEASE` 和 `GLOBAL_RELEASE` 设为两个版本解压后的发行包目录，`CN_INVENTORY_SHA256` 和 `GLOBAL_INVENTORY_SHA256` 设为各自 `SHA256SUMS.json` 的摘要。两个发行包的架构（`x64` 或 `arm64`）都要一致。
+在干净的 Ubuntu 24.04 构建机上运行 `sudo sh host/install-host-dependencies.sh`，安装密钥环、AppArmor、Python 3 和 Chromium 运行库。关闭构建机，把系统盘挂载到另一台 Linux 机器上。把 `IMAGE_ROOT` 设为挂载点，`CN_RELEASE` 和 `GLOBAL_RELEASE` 设为两个版本解压后的发行包目录，`CN_INVENTORY_SHA256` 和 `GLOBAL_INVENTORY_SHA256` 设为各自 `SHA256SUMS.json` 的摘要。两个发行包的架构（`x64` 或 `arm64`）都要一致。
 
 ```sh
 sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
@@ -117,6 +117,8 @@ sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
 ```
 
 安装脚本先核对每份清单和其中列出的每个文件，以及每个发行包的版本和架构，再把两个发行包并排装到 `/opt/cindy-cloud-host/<摘要>`。服务运行 `/usr/local/lib/cindy-cloud-host/run`，这个属主为 root 的脚本记录了每个区域对应的发行包。每次启动时它读取区域文件，运行该发行包的 `cindy-host login --cloud-guest --region=<区域>`，再运行 `cindy-host serve`；区域文件无效时以非零状态退出，服务启动失败。开机选择区域时不安装任何东西。Host 第一次登录成功后删除另一个区域的发行包（[见上文](#删除没选中的区域)）。在仓库之外运行安装脚本时，要把 `ssh_access_gate.py`、`region.sh`、`unselected_release.py` 和 `remove-unselected.py` 放在它旁边。交付引导程序为机器准备好注册材料、写入区域文件后，启用 `cindy-cloud-host.service`。
+
+安装器还会为两套发行包的 Chromium 各写入只匹配确切可执行文件路径的 AppArmor profile。发布镜像前，在国内版和国际版的一次性克隆机上分别运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "<对应区域发行清单摘要>"`，检查运行库、沙箱渲染和全局用户命名空间限制，详见[验收步骤](docs/cindy-readiness.md#host-chromium)。
 
 开通方应把用户开通时起的名字传给交付引导。**启用 Host 用户服务之前**，在新机器上调用：
 

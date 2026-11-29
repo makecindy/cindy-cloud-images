@@ -4,7 +4,10 @@ import importlib.util
 import json
 import os
 import subprocess
+import stat
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "host_image", Path(__file__).with_name("prepare-host-image.py")
@@ -12,18 +15,20 @@ spec = importlib.util.spec_from_file_location(
 image = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(image)
 REGION_SOURCE = (Path(__file__).parent.parent / "common/region.sh").read_text()
+ROOT_PROTECTED = image.require_root_protected
 
 
 def make_release(directory, region, build="exit 37"):
     (directory / "bin").mkdir(parents=True)
     (directory / "release.json").write_text(
-        json.dumps(dict(region=region, platform="linux", arch="x64"))
+        json.dumps(dict(region=region, platform="linux", arch="x64", chromiumExecutable=image.CHROMIUM_ENTRY))
     )
     # The launcher reports which release ran and with which arguments.
     (directory / "cindy-host").write_text(f'#!/bin/sh\nprintf "%s\\n" {region} "$@"\n')
-    for name in ("bin/node", "bin/host.mjs"):
+    (directory / image.CHROMIUM_ENTRY).parent.mkdir(parents=True)
+    for name in ("bin/node", "bin/host.mjs", image.CHROMIUM_ENTRY):
         (directory / name).write_text(build)
-    for name in ("cindy-host", "bin/node", "bin/host.mjs"):
+    for name in ("cindy-host", "bin/node", "bin/host.mjs", image.CHROMIUM_ENTRY):
         (directory / name).chmod(0o755)
     files = {
         str(p.relative_to(directory)): image.digest(p)
@@ -41,6 +46,9 @@ class HostImageTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name).resolve()
         self.root = self.work / "root"
+        protection = patch.object(image, "require_root_protected")
+        protection.start()
+        self.addCleanup(protection.stop)
         self.pins = {}
         self.releases = {}
         for region in ("cn", "global"):
@@ -65,6 +73,11 @@ class HostImageTest(unittest.TestCase):
         for region in ("cn", "global"):
             installed = root / "opt/cindy-cloud-host" / pins[region]
             self.assertIn(f'"region": "{region}"', (installed / "release.json").read_text())
+            profile = root / "etc/apparmor.d" / f"cindy-host-chromium-{pins[region]}"
+            self.assertIn(f"/opt/cindy-cloud-host/{pins[region]}/{image.CHROMIUM_ENTRY} flags=(unconfined)", profile.read_text())
+            self.assertIn("  userns,", profile.read_text())
+            self.assertNotIn("*", profile.read_text())
+        self.assertTrue((root / "usr/local/lib/cindy-cloud-host/check-chromium").stat().st_mode & 0o111)
         unit = (root / "etc/systemd/user/cindy-cloud-host.service").read_text()
         self.assertIn("ExecStartPre=/usr/local/lib/cindy-cloud-host/run login\n", unit)
         self.assertIn("ExecStart=/usr/local/lib/cindy-cloud-host/run serve\n", unit)
@@ -165,6 +178,33 @@ class HostImageTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertEqual(run("status").returncode, 2)
+
+    def test_only_root_protected_chromium_paths_are_accepted(self):
+        with TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            parent = root / "release"
+            parent.mkdir()
+            browser = parent / "chrome"
+            browser.touch()
+            protected = {
+                root: SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755),
+                parent: SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755),
+                browser: SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o755),
+            }
+            with patch.object(Path, "lstat", autospec=True, side_effect=protected.__getitem__):
+                ROOT_PROTECTED(root, browser)
+            for target, uid, mode in (
+                (browser, 1000, stat.S_IFREG | 0o755),
+                (browser, 0, stat.S_IFREG | 0o775),
+                (browser, 0, stat.S_IFLNK | 0o555),
+                (parent, 0, stat.S_IFDIR | 0o777),
+            ):
+                with self.subTest(target=target.name, uid=uid, mode=mode):
+                    bad = {**protected, target: SimpleNamespace(st_uid=uid, st_mode=mode)}
+                    with patch.object(Path, "lstat", autospec=True, side_effect=bad.__getitem__):
+                        with self.assertRaisesRegex(ValueError, "root-owned and not writable"):
+                            ROOT_PROTECTED(root, browser)
+
 
 
 if __name__ == "__main__":
