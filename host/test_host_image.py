@@ -2,6 +2,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import importlib.util
 import json
+import stat
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,18 +15,31 @@ spec.loader.exec_module(image)
 
 
 class HostImageTest(unittest.TestCase):
-    def test_rejects_a_writable_or_linked_chromium_path(self):
+    def test_only_root_protected_chromium_paths_are_accepted(self):
         with TemporaryDirectory() as work:
             root = Path(work).resolve()
-            browser = root / "chrome"
+            parent = root / "release"
+            parent.mkdir()
+            browser = parent / "chrome"
             browser.touch()
-            browser.chmod(0o666)
-            with self.assertRaisesRegex(ValueError, "root-owned and not writable"):
+            protected = {
+                root: SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755),
+                parent: SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755),
+                browser: SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o755),
+            }
+            with patch.object(Path, "lstat", autospec=True, side_effect=protected.__getitem__):
                 image.require_root_protected(root, browser)
-            browser.unlink()
-            browser.symlink_to(root / "outside")
-            with self.assertRaisesRegex(ValueError, "root-owned and not writable"):
-                image.require_root_protected(root, browser)
+            for target, uid, mode in (
+                (browser, 1000, stat.S_IFREG | 0o755),
+                (browser, 0, stat.S_IFREG | 0o775),
+                (browser, 0, stat.S_IFLNK | 0o555),
+                (parent, 0, stat.S_IFDIR | 0o777),
+            ):
+                with self.subTest(target=target.name, uid=uid, mode=mode):
+                    bad = {**protected, target: SimpleNamespace(st_uid=uid, st_mode=mode)}
+                    with patch.object(Path, "lstat", autospec=True, side_effect=bad.__getitem__):
+                        with self.assertRaisesRegex(ValueError, "root-owned and not writable"):
+                            image.require_root_protected(root, browser)
 
     @patch.object(image, "require_root_protected")
     def test_verified_release_is_inert_and_repeatable(self, _ownership):
