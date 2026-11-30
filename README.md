@@ -124,7 +124,7 @@ sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
 
 The installer verifies both inventories and every listed file, and each release's edition and architecture, before installing both side by side under `/opt/cindy-cloud-host/<digest>`. It installs a root-owned AppArmor profile for the exact Chromium executable in each release; a profile for a service-writable directory would give a replacement executable the same user namespace exception. The service runs `/usr/local/lib/cindy-cloud-host/run`, a root-owned script that maps each region to its release. At each start it reads the region file and runs that release's `cindy-host login --cloud-guest --region=<region>`, then `cindy-host serve`. With an invalid region file it exits non-zero, so the unit fails. Selection installs nothing at boot. After Host's first sign-in, the other region's release is deleted ([see above](#removing-the-unused-regions-release)). Running the installer from a copy outside the repository needs `ssh_access_gate.py`, `region.sh`, `unselected_release.py` and `remove-unselected.py` beside it. The deployment bootstrap writes the region file and enables `cindy-cloud-host.service` for the guest after provisioning its enrollment material.
 
-Before publishing the image, boot disposable clones for both regions and run `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "$CN_INVENTORY_SHA256"` or `"$GLOBAL_INVENTORY_SHA256"` on the corresponding clone. The check requires complete dynamic linkage, a sandboxed render of `about:blank` and the global AppArmor user namespace restriction enabled. See the [upgrade procedure](docs/cindy-readiness.md#host-chromium) for ordering and rollback.
+Before publishing the image, boot disposable clones for both regions and run `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "$CN_INVENTORY_SHA256"` or `"$GLOBAL_INVENTORY_SHA256"` on the corresponding clone. The check requires complete dynamic linkage and the global AppArmor user namespace restriction enabled. It uses each release's Node and Playwright to open a test page with Chromium's user namespace sandbox enabled, read the rendered text, capture a screenshot, and close the browser within a deadline. See the [upgrade procedure](docs/cindy-readiness.md#host-chromium) for ordering and rollback.
 
 The provisioner passes the name chosen when the machine was created to the deployment bootstrap. **Before enabling the Host user service** on the new machine, run:
 
@@ -155,11 +155,11 @@ common/    Shared by both images: offline sealing, the SSH access gate, the regi
 docs/      Readiness checklist and builder maintenance
 ```
 
-Each directory keeps its tests beside the code they cover (`test_*.py`).
+Each directory keeps its tests beside the code they cover.
 
 ## Local checks
 
-Run `make test` with Bash, Make and Python 3.9+ on a development machine. The tests use temporary directories and require no cloud credentials. GitHub Actions runs the same checks on Ubuntu. Full installation and guest startup are separate image acceptance steps.
+Run `make test` with Bash, Make, Python 3.9+ and Node.js 20+ on a development machine. The tests use temporary directories and require no cloud credentials. GitHub Actions runs the same checks on Ubuntu. Full installation and guest startup are separate image acceptance steps.
 
 ## Documentation
 

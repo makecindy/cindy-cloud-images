@@ -118,7 +118,7 @@ sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
 
 安装脚本先核对每份清单和其中列出的每个文件，以及每个发行包的版本和架构，再把两个发行包并排装到 `/opt/cindy-cloud-host/<摘要>`。服务运行 `/usr/local/lib/cindy-cloud-host/run`，这个属主为 root 的脚本记录了每个区域对应的发行包。每次启动时它读取区域文件，运行该发行包的 `cindy-host login --cloud-guest --region=<区域>`，再运行 `cindy-host serve`；区域文件无效时以非零状态退出，服务启动失败。开机选择区域时不安装任何东西。Host 第一次登录成功后删除另一个区域的发行包（[见上文](#删除没选中的区域)）。在仓库之外运行安装脚本时，要把 `ssh_access_gate.py`、`region.sh`、`unselected_release.py` 和 `remove-unselected.py` 放在它旁边。交付引导程序为机器准备好注册材料、写入区域文件后，启用 `cindy-cloud-host.service`。
 
-安装器还会为两套发行包的 Chromium 各写入只匹配确切可执行文件路径的 AppArmor profile。发布镜像前，在国内版和国际版的一次性克隆机上分别运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "<对应区域发行清单摘要>"`，检查运行库、沙箱渲染和全局用户命名空间限制，详见[验收步骤](docs/cindy-readiness.md#host-chromium)。
+安装器还会为两套发行包的 Chromium 各写入只匹配确切可执行文件路径的 AppArmor profile。发布镜像前，在国内版和国际版的一次性克隆机上分别运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "<对应区域发行清单摘要>"`。自检核对对应发行包的 Chromium 动态库和 AppArmor 全局用户命名空间限制，再用发行包内的 Node 和 Playwright，以用户命名空间沙箱打开测试页，在时限内读取文字、截图并关闭浏览器。升级和回滚顺序见[Host Chromium 验收](docs/cindy-readiness.md#host-chromium)。
 
 开通方应把用户开通时起的名字传给交付引导。**启用 Host 用户服务之前**，在新机器上调用：
 
@@ -155,11 +155,11 @@ common/    两种镜像共用：离线封存、SSH 访问闸门和区域读取�
 docs/      交付验收清单和制镜机维护
 ```
 
-每个目录的测试和它覆盖的代码放在一起（`test_*.py`）。
+每个目录的测试和它覆盖的代码放在一起。
 
 ## 本地检查
 
-在开发机上用 Bash、Make 和 Python 3.9+ 运行 `make test`。测试只使用临时目录，不需要任何云端凭据。GitHub Actions 在 Ubuntu 上运行同样的检查。完整安装和机器启动属于单独的镜像验收步骤。
+在开发机上用 Bash、Make、Python 3.9+ 和 Node.js 20+ 运行 `make test`。测试只使用临时目录，不需要任何云端凭据。GitHub Actions 在 Ubuntu 上运行同样的检查。完整安装和机器启动属于单独的镜像验收步骤。
 
 ## 文档
 

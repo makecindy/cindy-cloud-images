@@ -9,8 +9,10 @@ case "$1" in
     *[!a-f0-9]*) fail 'Invalid release inventory SHA-256.' ;;
 esac
 [ "${#1}" -eq 64 ] || fail 'Invalid release inventory SHA-256.'
-chrome="/opt/cindy-cloud-host/$1/resources/chromium/chrome"
+release="/opt/cindy-cloud-host/$1"
+chrome="$release/resources/chromium/chrome"
 [ -x "$chrome" ] || fail 'The pinned Chromium executable is missing.'
+[ -x "$release/bin/node" ] || fail 'The pinned Host Node executable is missing.'
 [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ] ||
     fail 'The global AppArmor user namespace restriction must be enabled.'
 
@@ -21,10 +23,40 @@ fi
 data=$(mktemp -d)
 trap 'rm -rf -- "$data"' EXIT
 # Test the user namespace sandbox explicitly, without allowing setuid fallback.
-unset CHROME_DEVEL_SANDBOX
-timeout --kill-after=5s 25s "$chrome" --headless --disable-setuid-sandbox \
-    --disable-background-networking --no-first-run --no-default-browser-check \
-    --user-data-dir="$data" --dump-dom about:blank > "$data/page.html"
-grep -q '<html><head></head><body></body></html>' "$data/page.html" ||
-    fail 'Sandboxed Chromium did not render about:blank.'
-echo 'Chromium dependencies, sandboxed about:blank, and AppArmor userns restriction verified.'
+unset CHROME_DEVEL_SANDBOX NODE_OPTIONS NODE_PATH
+# Use the Host's Playwright/CDP path. The timeout also bounds page creation and browser shutdown.
+HOME="$data" TMPDIR="$data" timeout --kill-after=5s 25s "$release/bin/node" - "$release" "$chrome" <<'NODE'
+const [release, executablePath] = process.argv.slice(2);
+const { chromium } = require(release + '/node_modules/playwright-core');
+
+async function check() {
+    const browser = await chromium.launch({
+        executablePath,
+        headless: true,
+        chromiumSandbox: true,
+        args: ['--disable-setuid-sandbox'],
+        timeout: 10_000,
+    });
+    let screenshotBytes;
+    try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(5_000);
+        await page.goto('data:text/html,<p>ok</p>');
+        if (await page.locator('p').textContent() !== 'ok') {
+            throw new Error('Sandboxed Chromium did not render the expected text.');
+        }
+        screenshotBytes = (await page.screenshot()).length;
+        if (screenshotBytes === 0) {
+            throw new Error('Sandboxed Chromium returned an empty screenshot.');
+        }
+    } finally {
+        await browser.close();
+    }
+    console.log(`Chromium dependencies, AppArmor userns restriction, and sandboxed render verified (screenshot: ${screenshotBytes} bytes).`);
+}
+
+check().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});
+NODE

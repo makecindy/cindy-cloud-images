@@ -49,7 +49,7 @@ Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会
 
 1. 核对新发行清单的预期 SHA-256 和每个文件的摘要。用 root 把完整新版安装到新的摘要目录，并保留发行清单。先保留旧目录和旧 profile。
 2. 安装匹配新版本确切路径的 AppArmor profile，用 `apparmor_parser -r /etc/apparmor.d/cindy-host-chromium-<摘要>` 加载。保持全局 `kernel.apparmor_restrict_unprivileged_userns=1`。
-3. 分别在国内版和国际版的一次性克隆机上运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium <对应区域摘要>`。它检查 `ldd` 没有缺库、沙箱模式能渲染 `about:blank` 和全局限制仍开启。两个区域都通过后才可发布。
+3. 分别在国内版和国际版的一次性克隆机上运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium <对应区域摘要>`。它检查 `ldd` 没有缺库和全局限制仍开启，再用对应发行包内的 Node 和 Playwright，以用户命名空间沙箱启动 Chromium，在时限内打开测试页、读取文字、截图并关闭浏览器。两个区域都通过后才可发布。
 4. 切换服务到新发行目录。如果服务单独配置 Chromium 路径，同时切换到对应的已校验版本。确认新服务和沙箱正常后，卸载旧 profile 并清理旧目录。失败时保持或切回旧版本。
 
 ## 首次开机验收
