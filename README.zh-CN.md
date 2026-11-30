@@ -87,6 +87,8 @@ sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
 
 安装脚本先核对清单和其中列出的每个文件，再安装发行包和服务。交付引导程序为机器准备好注册材料后，启用 `cindy-cloud-host.service`。
 
+发布镜像前，启动一次性克隆，运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "$INVENTORY_SHA256"`。自检核对 Chromium 动态库和 AppArmor 全局用户命名空间限制，再用发行包内的 Node 和 Playwright，以用户命名空间沙箱打开测试页，在时限内读取文字、截图并关闭浏览器。升级和回滚顺序见 [Host Chromium 验收](docs/cindy-readiness.md#host-chromium)。
+
 开通方应把用户开通时起的名字传给交付引导。**启用 Host 用户服务之前**，在新机器上调用：
 
 ```sh
