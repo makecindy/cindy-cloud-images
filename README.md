@@ -93,7 +93,7 @@ sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
 
 The installer verifies the inventory and every listed file. It installs a root-owned release under `/opt/cindy-cloud-host/<inventory SHA-256>/` and an AppArmor profile for the exact Chromium executable in that release. A profile for a service-writable directory would give a replacement executable the same user namespace exception.
 
-Before publishing the image, boot a disposable clone and run `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "$INVENTORY_SHA256"`. The check requires complete dynamic linkage, a sandboxed render of `about:blank` and the global AppArmor user namespace restriction enabled. See the [upgrade procedure](docs/cindy-readiness.md#host-chromium) for ordering and rollback. The deployment bootstrap enables `cindy-cloud-host.service` after provisioning enrollment material.
+Before publishing the image, boot a disposable clone and run `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "$INVENTORY_SHA256"`. The check requires complete dynamic linkage and the global AppArmor user namespace restriction enabled. It uses the release's Node and Playwright to open a test page with Chromium's user namespace sandbox enabled, read the rendered text, capture a screenshot, and close the browser within a deadline. See the [upgrade procedure](docs/cindy-readiness.md#host-chromium) for ordering and rollback. The deployment bootstrap enables `cindy-cloud-host.service` after provisioning enrollment material.
 
 The provisioner passes the name chosen when the machine was created to the deployment bootstrap. **Before enabling the Host user service** on the new machine, run:
 
