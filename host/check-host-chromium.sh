@@ -25,7 +25,7 @@ trap 'rm -rf -- "$data"' EXIT
 # Test the user namespace sandbox explicitly, without allowing setuid fallback.
 unset CHROME_DEVEL_SANDBOX NODE_OPTIONS NODE_PATH
 # Use the Host's Playwright/CDP path. The timeout also bounds page creation and browser shutdown.
-TMPDIR="$data" timeout --kill-after=5s 25s "$release/bin/node" - "$release" "$chrome" <<'NODE'
+HOME="$data" TMPDIR="$data" timeout --kill-after=5s 25s "$release/bin/node" - "$release" "$chrome" <<'NODE'
 const [release, executablePath] = process.argv.slice(2);
 const { chromium } = require(release + '/node_modules/playwright-core');
 
