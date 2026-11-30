@@ -32,25 +32,29 @@ class DesktopAppearanceTest(unittest.TestCase):
         self.assertTrue((APPEARANCE_DIR / Path(images[0]).name).is_file())
 
         panel_root = ET.parse(APPEARANCE_DIR / "xfce4-panel.xml").getroot()
-        plugin_ids = []
-        for prop in panel_root.iter("property"):
-            if prop.attrib.get("name") == "plugin-ids":
-                plugin_ids = [int(value.attrib["value"]) for value in prop.findall("value")]
+        plugin_id_props = [
+            prop for prop in panel_root.iter("property") if prop.attrib.get("name") == "plugin-ids"
+        ]
+        self.assertEqual(len(plugin_id_props), 1)
+        plugin_ids = [int(value.attrib["value"]) for value in plugin_id_props[0].findall("value")]
         self.assertTrue(plugin_ids)
+        self.assertEqual(len(plugin_ids), len(set(plugin_ids)))
         plugins_section = next(
             prop for prop in panel_root.findall("property") if prop.attrib.get("name") == "plugins"
         )
-        defined_plugins = {prop.attrib["name"] for prop in plugins_section.findall("property")}
-        self.assertEqual(defined_plugins, {f"plugin-{plugin_id}" for plugin_id in plugin_ids})
+        defined_plugins = [prop.attrib["name"] for prop in plugins_section.findall("property")]
+        self.assertEqual(len(defined_plugins), len(set(defined_plugins)))
+        self.assertEqual(set(defined_plugins), {f"plugin-{plugin_id}" for plugin_id in plugin_ids})
 
-        pinned = {
+        pinned = [
             value.attrib["value"]
             for prop in plugins_section.iter("property")
             if prop.attrib.get("name") == "items"
             for value in prop.findall("value")
-        }
+        ]
+        self.assertEqual(len(pinned), len(set(pinned)))
         self.assertEqual(
-            pinned,
+            set(pinned),
             {
                 "/usr/local/share/cindy-cloud-desktop/cindy.desktop",
                 "/usr/share/applications/google-chrome.desktop",
