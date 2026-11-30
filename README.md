@@ -124,11 +124,11 @@ common/    Shared by both images: offline sealing and the SSH access gate
 docs/      Readiness checklist and builder maintenance
 ```
 
-Each directory keeps its tests beside the code they cover (`test_*.py`).
+Each directory keeps its tests beside the code they cover.
 
 ## Local checks
 
-Run `make test` with Bash, Make and Python 3.9+ on a development machine. The tests use temporary directories and require no cloud credentials. GitHub Actions runs the same checks on Ubuntu. Full installation and guest startup are separate image acceptance steps.
+Run `make test` with Bash, Make, Python 3.9+ and Node.js 20+ on a development machine. The tests use temporary directories and require no cloud credentials. GitHub Actions runs the same checks on Ubuntu. Full installation and guest startup are separate image acceptance steps.
 
 ## Documentation
 
