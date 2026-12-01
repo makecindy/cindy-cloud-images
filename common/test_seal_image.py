@@ -66,6 +66,8 @@ class SealImageTest(unittest.TestCase):
                 ".config/CindyDev/auto-update-settings.json",
                 ".config/google-chrome/Default/History",
                 ".cache/google-chrome/Default/Cache_Data/index",
+                ".docker/config.json",
+                ".config/gh/hosts.yml",
                 ".pki/nssdb/cert9.db",
                 ".mozilla/firefox/profiles.ini",
                 "snap/firefox/common/.mozilla/firefox/profiles.ini",
@@ -111,11 +113,16 @@ class SealImageTest(unittest.TestCase):
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
             ufw_backup = write("etc/ufw/user.rules.20261202_010000")
+            docker_key = write("etc/docker/key.json", '{"kty":"EC"}')
             write("etc/machine-id")
             module.seal(root)
             self.assertEqual((root / "etc/machine-id").read_text(), "uninitialized\n")
             self.assertFalse(
-                host_key.exists() or cloud.exists() or first_boot_update.exists() or ufw_backup.exists()
+                host_key.exists()
+                or cloud.exists()
+                or first_boot_update.exists()
+                or ufw_backup.exists()
+                or docker_key.exists()
             )
             self.assertTrue((root / "etc/ufw/user.rules").is_file())
 

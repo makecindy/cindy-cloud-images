@@ -89,6 +89,8 @@ def seal(root):
         ".config/CindyGlobal",
         ".config/google-chrome",
         ".cache/google-chrome",
+        ".docker/config.json",
+        ".config/gh",
         ".pki/nssdb",
         ".mozilla/firefox",
         "snap/firefox",
@@ -126,6 +128,8 @@ def seal(root):
         checked("var/log/cloud-init-output.log"),
         # Each clone installs the newest Cindy on its own first boot (desktop/install-desktop.sh).
         checked("var/lib/cindy-cloud-desktop/update.done"),
+        # Each clone generates its own Docker Engine ID on first startup.
+        checked("etc/docker/key.json"),
     ]
     removals.extend(
         checked(str(p.relative_to(root)))
