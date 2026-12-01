@@ -52,6 +52,7 @@ apt-get install -y --no-install-recommends \
   language-pack-es language-pack-gnome-es \
   language-pack-pt language-pack-gnome-pt \
   git rsync ripgrep unzip zip ufw
+bash "$desktop_dir/../common/install-dev-tools.sh"
 locale-gen en_US.UTF-8 zh_CN.UTF-8 zh_TW.UTF-8 ja_JP.UTF-8 ko_KR.UTF-8 \
   de_DE.UTF-8 fr_FR.UTF-8 es_ES.UTF-8 pt_BR.UTF-8 pt_PT.UTF-8
 if $prepare_only; then

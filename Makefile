@@ -1,5 +1,6 @@
 .PHONY: test
 test:
+	bash -n common/install-dev-tools.sh
 	bash -n desktop/install-desktop.sh
 	bash -n desktop/install-appearance.sh
 	sh -n common/configure-host-baseline.sh

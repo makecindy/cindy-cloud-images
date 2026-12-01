@@ -33,7 +33,7 @@
 | **开机自启** | XFCE 开机启动 Cindy | systemd 用户服务先完成注册，再启动 Cindy Host |
 | **一台 Cindy 能操作的电脑** | 独立的 X11 会话，带 XTest 输入、剪贴板工具、AT-SPI 和用户 D-Bus | 终端和后台任务 |
 | **浏览器** | Chrome Stable 处理网页链接，Firefox 可选 | 由具体任务按需安装 |
-| **文件与开发** | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq | 随 Host 发行包提供 Node 运行时 |
+| **文件与开发** | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq、build-essential、Python 3/venv/pip、Node.js LTS（含 corepack）、uv、mise、GitHub CLI (`gh`) 及 Docker Engine + Compose/Buildx | 共用开发工具与 Docker Engine（`common/install-dev-tools.sh`），以及随 Host 发行包提供的 Node 运行时 |
 | **语言与显示** | 十种界面语言，中日韩字体和 emoji 字体，1600 × 1000 或 1920 × 1080 | 随 Ubuntu 基础环境 |
 | **Cindy 更新** | 首次开机装上最新正式版，之后空闲时自动安装更新 | 固定为镜像里的版本 |
 | **外观** | Cindy Whisper 壁纸、深色窗口，底栏固定 Cindy、Chrome、文件和终端 | — |
