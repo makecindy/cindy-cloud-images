@@ -92,6 +92,58 @@ def check_removal(root, checked, owner, releases):
         raise ValueError("The unused region's release removal is not installed for both releases")
 
 
+def _verify_host_baseline(root, checked):
+    shadow = checked("etc/shadow")
+    if not shadow.is_file():
+        raise ValueError("ubuntu password must be disabled (*) before sealing")
+    ubuntu_hash = None
+    for line in shadow.read_text().splitlines():
+        if line.startswith("ubuntu:"):
+            parts = line.split(":")
+            if len(parts) >= 2:
+                ubuntu_hash = parts[1]
+            break
+    if ubuntu_hash != "*":
+        raise ValueError("ubuntu password must be disabled (*) before sealing")
+
+    ufw_conf = checked("etc/ufw/ufw.conf")
+    if not ufw_conf.is_file() or not re.search(r"^ENABLED=yes\s*$", ufw_conf.read_text(), re.M):
+        raise ValueError("ufw must be enabled in etc/ufw/ufw.conf before sealing")
+
+    ufw_default = checked("etc/default/ufw")
+    default_text = ufw_default.read_text() if ufw_default.is_file() else ""
+    if not (
+        re.search(r'^DEFAULT_INPUT_POLICY="?DROP"?\s*$', default_text, re.M)
+        and re.search(r'^DEFAULT_OUTPUT_POLICY="?ACCEPT"?\s*$', default_text, re.M)
+    ):
+        raise ValueError("ufw default policy must deny incoming and allow outgoing")
+
+    for name, chain in (("user.rules", "ufw-user-input"), ("user6.rules", "ufw6-user-input")):
+        rules = checked(f"etc/ufw/{name}")
+        incoming = []
+        if rules.is_file():
+            for line in rules.read_text().splitlines():
+                fields = line.split()
+                if fields and re.fullmatch(r"\[\d+:\d+\]", fields[0]):
+                    fields = fields[1:]
+                if len(fields) >= 2 and fields[0].startswith("-") and fields[1] in (chain, "INPUT"):
+                    incoming.append(fields)
+        if incoming != [["-A", chain, "-p", "tcp", "--dport", "22", "-j", "ACCEPT"]]:
+            raise ValueError(f"ufw must allow only inbound TCP 22 in etc/ufw/{name} before sealing")
+
+    ufw_want = root / "etc/systemd/system/multi-user.target.wants/ufw.service"
+    parent = ufw_want.parent
+    while not parent.exists():
+        parent = parent.parent
+    if parent.resolve() != parent or not ufw_want.is_relative_to(root):
+        raise ValueError("Unexpected systemd wants directory")
+    if not ufw_want.is_symlink() or os.readlink(ufw_want) not in (
+        "/lib/systemd/system/ufw.service",
+        "/usr/lib/systemd/system/ufw.service",
+    ):
+        raise ValueError("ufw.service must be enabled before sealing")
+
+
 def seal(root):
     root = root.resolve(strict=True)
     if root == Path("/"):
@@ -112,6 +164,7 @@ def seal(root):
         raise ValueError("Provisioned region is present in builder")
     if not checked("usr/local/lib/cindy-cloud/region").is_file():
         raise ValueError("Region reader missing")
+    _verify_host_baseline(root, checked)
     owner = checked("home/ubuntu")
     for name in (
         ".local/share/keyrings",
@@ -196,6 +249,10 @@ def seal(root):
     removals.extend(
         checked(str(p.relative_to(root)))
         for p in checked("etc/ssh").glob("ssh_host_*_key*")
+    )
+    removals.extend(
+        checked(str(p.relative_to(root)))
+        for p in checked("etc/ufw").glob("*.rules.[0-9]*_[0-9]*")
     )
     machine_id = checked("etc/machine-id")
     dbus_id = root / "var/lib/dbus/machine-id"

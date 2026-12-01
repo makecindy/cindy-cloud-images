@@ -277,6 +277,7 @@ if __name__ == "__main__":
         "usr/bin/flock",
         "usr/bin/python3",
         "usr/sbin/apparmor_parser",
+        "usr/sbin/ufw",
     )
     triplet = {"x64": "x86_64-linux-gnu", "arm64": "aarch64-linux-gnu"}[args.arch]
     libraries = tuple(f"usr/lib/{triplet}/{name}" for name in ("libasound.so.2", "libgbm.so.1"))

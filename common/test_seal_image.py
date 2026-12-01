@@ -72,16 +72,47 @@ def damage_removal(root, releases):
     }
 
 
+def ufw_rules(prefix, *extra_rules, ssh=True):
+    return "\n".join([
+        "*filter",
+        f":{prefix}-user-input - [0:0]",
+        f":{prefix}-user-limit-accept - [0:0]",
+        "### RULES ###",
+        *([f"-A {prefix}-user-input -p tcp --dport 22 -j ACCEPT"] if ssh else []),
+        *extra_rules,
+        "### END RULES ###",
+        f"-A {prefix}-user-limit-accept -j ACCEPT",
+        "COMMIT",
+        "",
+    ])
+
+
+def write_valid_baseline(root):
+    def write(name, data="fixture"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data)
+        return path
+
+    write("etc/shadow", "root:*:19000:0:99999:7:::\nubuntu:*:19000:0:99999:7:::\n")
+    write("etc/ufw/ufw.conf", "ENABLED=yes\nLOGLEVEL=low\n")
+    write("etc/default/ufw", 'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n')
+    write("etc/ufw/user.rules", ufw_rules("ufw"))
+    write("etc/ufw/user6.rules", ufw_rules("ufw6"))
+    wants = root / "etc/systemd/system/multi-user.target.wants"
+    wants.mkdir(parents=True, exist_ok=True)
+    link = wants / "ufw.service"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to("/usr/lib/systemd/system/ufw.service")
+    return write
+
+
 class SealImageTest(unittest.TestCase):
     def test_retains_user_data_and_only_seals_clean_offline_image(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-
-            def write(name, data="fixture"):
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(data)
-                return path
+            write = write_valid_baseline(root)
 
             prepare_host(root)
             user = write("home/ubuntu/.config/Cindy/session")
@@ -149,6 +180,7 @@ class SealImageTest(unittest.TestCase):
             region.unlink()
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
+            ufw_backup = write("etc/ufw/user.rules.20261202_010000")
             selected = write("var/lib/cindy-cloud-desktop/region.selected", "cn\n")
             removed = write("var/lib/cindy-cloud/unselected-removed", "cn\n")
             write("etc/machine-id")
@@ -156,10 +188,12 @@ class SealImageTest(unittest.TestCase):
             self.assertEqual((root / "etc/machine-id").read_text(), "uninitialized\n")
             self.assertFalse(host_key.exists() or cloud.exists() or first_boot_update.exists() or selected.exists())
             self.assertFalse(removed.exists(), "Each clone removes its unused release after its own sign-in")
+            self.assertFalse(ufw_backup.exists())
 
     def test_host_image_selects_between_both_regions(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
+            write_valid_baseline(root)
             prepare_host(root)
             write(root, "etc/machine-id")
             runner = root / "usr/local/lib/cindy-cloud-host/run"
@@ -194,6 +228,7 @@ class SealImageTest(unittest.TestCase):
     def test_desktop_image_carries_both_clean_user_installs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
+            write_valid_baseline(root)
             write(root, "etc/machine-id")
             prefixes = prepare_desktop(root)
             home = root / "home/ubuntu"
@@ -245,6 +280,7 @@ class SealImageTest(unittest.TestCase):
     def test_a_development_desktop_image_has_no_user_installs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
+            write_valid_baseline(root)
             write(root, "etc/systemd/user/cindy-cloud-desktop.service")
             write(root, "usr/local/lib/cindy-cloud/region", "#!/bin/bash\n")
             write(root, "etc/machine-id")
@@ -252,3 +288,67 @@ class SealImageTest(unittest.TestCase):
                 module.seal(root)
             write(root, "usr/local/lib/cindy-cloud-desktop/system-package", "cindydev\n")
             module.seal(root)
+
+    def test_refuses_image_without_disabled_ubuntu_password_or_ufw_baseline(self):
+        cases = [
+            ("active hash", "etc/shadow", "ubuntu:$y$j9T$abc:19000:0:99999:7:::\n", "ubuntu password"),
+            ("empty password", "etc/shadow", "ubuntu::19000:0:99999:7:::\n", "ubuntu password"),
+            ("bang-locked password", "etc/shadow", "ubuntu:!$y$j9T$abc:19000:0:99999:7:::\n", "ubuntu password"),
+            ("ufw disabled", "etc/ufw/ufw.conf", "ENABLED=no\n", "ufw must be enabled"),
+            (
+                "ufw allow incoming",
+                "etc/default/ufw",
+                'DEFAULT_INPUT_POLICY="ACCEPT"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n',
+                "default policy",
+            ),
+            ("ufw missing IPv4 SSH", "etc/ufw/user.rules", ufw_rules("ufw", ssh=False), "TCP 22"),
+            ("ufw missing IPv6 SSH", "etc/ufw/user6.rules", ufw_rules("ufw6", ssh=False), "TCP 22"),
+        ]
+        for label, rel, content, pattern in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                write = write_valid_baseline(root)
+                prepare_host(root)
+                write("etc/machine-id")
+                host_key = write("etc/ssh/ssh_host_ed25519_key")
+                write(rel, content)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    module.seal(root)
+                self.assertTrue(host_key.exists())
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write = write_valid_baseline(root)
+            prepare_host(root)
+            write("etc/machine-id")
+            (root / "etc/systemd/system/multi-user.target.wants/ufw.service").unlink()
+            with self.assertRaisesRegex(ValueError, "ufw.service must be enabled"):
+                module.seal(root)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write = write_valid_baseline(root)
+            prepare_host(root)
+            write("etc/machine-id")
+            link = root / "etc/systemd/system/multi-user.target.wants/ufw.service"
+            link.unlink()
+            link.symlink_to("/lib/systemd/system/ufw.service")
+            module.seal(root)
+            self.assertEqual(os.readlink(link), "/lib/systemd/system/ufw.service")
+
+    def test_refuses_extra_ufw_inbound_rules_before_sealing(self):
+        for filename, prefix in (("user.rules", "ufw"), ("user6.rules", "ufw6")):
+            for rule in (
+                f"-A {prefix}-user-input -p tcp --dport 8080 -j ACCEPT",
+                f"-A {prefix}-user-input -j {prefix}-user-limit-accept",
+                "-I INPUT -j ACCEPT",
+            ):
+                with self.subTest(filename=filename, rule=rule), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp).resolve()
+                    write = write_valid_baseline(root)
+                    prepare_host(root)
+                    host_key = write("etc/ssh/ssh_host_ed25519_key")
+                    write(f"etc/ufw/{filename}", ufw_rules(prefix, rule))
+                    with self.assertRaisesRegex(ValueError, filename):
+                        module.seal(root)
+                    self.assertTrue(host_key.exists())
