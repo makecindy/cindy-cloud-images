@@ -34,13 +34,18 @@ def _verify_host_baseline(root, checked):
     ):
         raise ValueError("ufw default policy must deny incoming and allow outgoing")
 
-    ufw_rules = checked("etc/ufw/user.rules")
-    if not ufw_rules.is_file() or not re.search(
-        r"^-A\s+ufw-user-input\s+-p\s+tcp\s+--dport\s+22\s+-j\s+ACCEPT(?:\s|$)",
-        ufw_rules.read_text(),
-        re.M,
-    ):
-        raise ValueError("ufw must allow TCP 22 in etc/ufw/user.rules before sealing")
+    for name, chain in (("user.rules", "ufw-user-input"), ("user6.rules", "ufw6-user-input")):
+        rules = checked(f"etc/ufw/{name}")
+        incoming = []
+        if rules.is_file():
+            for line in rules.read_text().splitlines():
+                fields = line.split()
+                if fields and re.fullmatch(r"\[\d+:\d+\]", fields[0]):
+                    fields = fields[1:]
+                if len(fields) >= 2 and fields[0].startswith("-") and fields[1] in (chain, "INPUT"):
+                    incoming.append(fields)
+        if incoming != [["-A", chain, "-p", "tcp", "--dport", "22", "-j", "ACCEPT"]]:
+            raise ValueError(f"ufw must allow only inbound TCP 22 in etc/ufw/{name} before sealing")
 
     ufw_want = root / "etc/systemd/system/multi-user.target.wants/ufw.service"
     parent = ufw_want.parent
