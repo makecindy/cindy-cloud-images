@@ -44,7 +44,11 @@ running, so its owner can hand it work from their own Cindy account right away.
 Every machine starts as its own. Sealing removes builder identities, SSH host
 keys and cloud-init state, and refuses an image that still carries enrollment
 files, keyring state or browser profiles. SSH accepts only the owner's device
-keys, which Cindy on the machine maintains.
+keys, which Cindy on the machine maintains. Both recipes disable `ubuntu`
+password login (`usermod -p '*' ubuntu`, preserving SSH key login and
+passwordless sudo) and enable `ufw` by default (deny incoming, allow outgoing,
+allow TCP 22) so services started on the machine stay closed until the user
+opens a port with `ufw`; sealing verifies both settings.
 
 ## From a clean Ubuntu to a ready machine
 
