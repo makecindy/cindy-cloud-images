@@ -11,11 +11,18 @@
 | 浏览器 | Chrome Stable 预装并处理网页链接，Firefox 可选。Cindy 可发现本机 Chrome | 由具体任务安装所需浏览器 |
 | 文件与开发 | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq | 随 Host 制品提供 Node 运行时，项目工具按任务准备 |
 | 语言与显示 | 交付参数决定初始语言、时区和分辨率。预装中文字体和 emoji 字体 | 随 Ubuntu 基础环境 |
-| Cindy 更新 | 首次开机装上最新正式版；之后系统包由 Cindy 自己更新，无人值守时空闲安装，见下文 | 固定为镜像里的版本 |
+| 区域 | 同一镜像带国内版和国际版，按交付写入的区域文件启动其一，首次登录成功后删除另一个，见下文 | 每次启动运行区域文件指定的发行包，首次登录成功后删除另一个 |
+| Cindy 更新 | 首次开机装上最新正式版；之后由 Cindy 自己更新，无人值守时空闲安装，见下文 | 固定为镜像里的版本 |
 
-桌面版 Cindy 是官方的系统 `.deb`，沿用它自带的 setuid 沙箱。Cindy 更新时通过 `pkexec` 替换系统包；桌面用户本来就有免密 sudo，所以镜像装上 `pkexec`，并用 `/etc/polkit-1/rules.d/49-cindy-cloud-desktop-update.rules` 让桌面用户的 `pkexec` 不再弹出没人能输的密码框，不多给权限。云主机平时没人点「重启以更新」，首次开机的 `activate` 会在 Cindy 启动前为桌面用户写入 `auto-update-settings.json`，打开空闲时自动安装；文件已存在时不改，用户关掉后保持关闭。国内版写在 `~/.config/Cindy`，国际版写在 `~/.config/CindyGlobal`。
+一个镜像同时服务国内和国际交付。交付服务只为非国内机器写入区域文件：`(umask 222;printf global>/etc/cindy-cloud/region)`，即内容 `global`（可以有一个换行）、`root:root`、权限 `0444`；国内机器不写，文件不存在按 `cn` 处理。文件存在但内容、属主、权限或类型（如符号链接）不对时不启动 Cindy，并输出原因，绝不改用另一个区域。两种镜像都用 `/usr/local/lib/cindy-cloud/region` 读取它；封存时镜像里不能有这个文件。
 
-镜像里的 Cindy 停在制镜时的版本。为了不让新开的机器先打开旧版、用不了多久又因更新重启，每台机器第一次开机时由 `cindy-cloud-desktop-update.service` 先装好最新正式版，桌面会话等它结束再启动 Cindy，最多等 20 分钟。它按镜像里 Cindy 的区域读取国内或国际的更新清单，只接受与已装包同名、同架构、版本号与清单一致的 `.deb`，并核对清单给出的 SHA-256。下载停滞、校验不符或开机 10 分钟内没下载完时保留镜像里的版本，之后交给 Cindy 自己更新。安装只在开机 10 分钟内开始，不会被时限打断；安装失败时 dpkg 会放回旧文件，停在配置阶段的会补完配置。完成后写入 `/var/lib/cindy-cloud-desktop/update.done`，之后开机不再运行；封存镜像时会删除这个标记，原地重装后的新系统盘也会重新检查。
+桌面版用 Cindy 自带的用户级安装布局：制镜时以 `ubuntu` 用户把两个区域的官方 `.deb` 分别装进 `~/.local/opt/cindy-cn` 和 `~/.local/opt/cindy-global`，不再安装系统包。用户级安装由 Cindy 自己原子切换版本，不需要 `pkexec`，所以镜像不再带 `pkexec` 和放行它的 polkit 规则（只有开发版镜像仍沿用系统包和这条规则）。用户级安装没有 setuid 沙箱助手，Ubuntu 24.04 又只允许有 AppArmor 配置的程序创建用户命名空间，所以镜像用 `/etc/apparmor.d/cindy-cloud-desktop` 只为这两个目录下的 `releases/*/Cindy` 放开 `userns`，不加别的权限。
+
+交付引导程序写好区域文件后调用 `activate`。它选中该区域的安装（另一个暂时保留，见下文），以 `ubuntu` 用户运行该安装的 `register-desktop.sh` 注册菜单项和 `cindy://` 链接，并把 XFCE 自启动项和底栏启动器指向它。区域文件无效或该区域的安装不完整时，`activate` 不启动 Cindy 和桌面会话、以状态 1 退出，同时写入 `update.done`，不让任何东西等待；改正后再次激活时，第一次选中区域会清掉这个标记，首次开机更新照常运行。云主机平时没人点「重启以更新」，`activate` 还会在 Cindy 启动前为桌面用户写入 `auto-update-settings.json`，打开空闲时自动安装；文件已存在时不改，用户关掉后保持关闭。国内版写在 `~/.config/Cindy`，国际版写在 `~/.config/CindyGlobal`。
+
+镜像里的 Cindy 停在制镜时的版本。为了不让新开的机器先打开旧版、用不了多久又因更新重启，`activate` 选好区域后启动 `cindy-cloud-desktop-update.service`，先装好最新正式版，桌面会话等它结束再启动 Cindy，最多等 20 分钟。它重新校验区域文件，只读取该区域的更新清单，只接受包名为 `cindy`、同架构、版本号与清单一致的 `.deb`，并核对清单给出的 SHA-256，用 APT 装好新包声明的依赖库，再交给选中安装自带的 `install-user.sh --install`；依赖库装不上时保留镜像里的版本；已是最新时不下载、不安装，国际版机器的开机时间与国内版相同。下载停滞、校验不符或开机 10 分钟内没下载完时保留镜像里的版本，之后交给 Cindy 自己更新。安装只在开机 10 分钟内开始，不会被时限打断；安装失败时 `current` 仍指向原来的版本。完成后写入 `/var/lib/cindy-cloud-desktop/update.done`，之后开机不再运行；中途重启时，因为已有 `region.selected` 标记，开机会继续这次检查。封存镜像时会删除这两个标记，原地重装后的新系统盘也会重新检查。
+
+两种镜像都在 Cindy 第一次登录成功后删除没选中的区域，给用户省磁盘。`cindy-cloud-remove-unselected.timer` 开机 2 分钟后起每 2 分钟检查一次：区域文件有效、指定区域的发行包还在，并且 `~ubuntu/.local/state/cindy-cloud/<requestId>/signed-in` 的内容等于 `/etc/cindy-cloud/enrollment.json` 里的 `membershipId`（Cindy 登录成功时写入）时，才删除另一个区域的发行包：桌面版是 `~/.local/opt/cindy-<另一个区域>`（以 `ubuntu` 用户删除），Host 是 `/opt/cindy-cloud-host/<摘要>`（以 root 删除）。登录前和区域文件无效时两套都保留；保留的发行包和用户数据一律不碰。删除失败只记日志、下次再试，不影响 Cindy 启动和注册；删完写入 `/var/lib/cindy-cloud/unselected-removed`，之后开机不再运行。封存时会删除这个标记。
 
 Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会记录浏览器初装版本。用户可修改自己的默认浏览器。Cindy 管理的浏览器配置和用户日常 Chrome 配置都在来宾内首次创建。
 
@@ -29,29 +36,29 @@ Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会
 
 ## 构建与发布
 
-1. CI 运行 `make test`。制镜使用干净的 Ubuntu 24.04 构建机，固定源提交和 Cindy 发行包摘要。记录架构、基础镜像版本和实装软件版本。
-2. 按[构建说明](../README.zh-CN.md)在关机并单独挂载的系统盘上执行封存。用封存镜像克隆两台一次性验收机，分别检查冷启、重启、设备密钥及系统身份各自生成。浏览器试用应在克隆机进行。
-3. 对每个拟开放的架构和运行形态，使用目标环境发布的客户端走下面的验收项。记录镜像仓提交、发行包摘要、Chrome 版本、云厂商镜像 ID、区域和验收结果。
+1. CI 运行 `make test`。制镜使用干净的 Ubuntu 24.04 构建机，固定源提交和两个区域的 Cindy 发行包摘要。记录架构、基础镜像版本和实装软件版本。
+2. 按[构建说明](../README.zh-CN.md)在关机并单独挂载的系统盘上执行封存。封存后的镜像里两个区域的发行包都在。用封存镜像克隆两台一次性验收机，分别检查冷启、重启、设备密钥及系统身份各自生成。浏览器试用应在克隆机进行。
+3. 对每个拟开放的架构和运行形态，使用目标环境发布的客户端走下面的验收项。国内（不写区域文件）和国际（`global`）两种交付都要验收，再用一个内容无效的区域文件确认 Cindy 不启动。记录镜像仓提交、两个发行包摘要（`/usr/local/lib/cindy-cloud-desktop/installer.sha256`）、Chrome 版本、云厂商镜像 ID、区域和验收结果。
 4. 验收通过后，由交付服务的部署配置引用该镜像 ID。回滚时把**新订单**指回已验收的上一版镜像，同时保留版本记录。已交付实例通过用户授权的更新或重装流程升级。
 
 ### Host Chromium
 
-镜像在 `/opt/cindy-cloud-host/<发行清单 SHA-256>/` 安装完整发行包。AppArmor 的 `userns` 许可只匹配该版本 Chromium 的确切路径。可执行文件、资源和各级父目录由 root 所有，服务用户不可写。服务用户可写的路径会让替换进去的同名程序取得同样的许可。Host 可以使用管理员配置的 Chromium 路径，AppArmor 许可仍绑定已加载 profile 指定的路径。
+镜像在 `/opt/cindy-cloud-host/<发行清单 SHA-256>/` 分别安装国内版和国际版完整发行包。AppArmor 的 `userns` 许可分别只匹配两个版本 Chromium 的确切路径。可执行文件、资源和各级父目录由 root 所有，服务用户不可写。服务用户可写的路径会让替换进去的同名程序取得同样的许可。Host 可以使用管理员配置的 Chromium 路径，AppArmor 许可仍绑定已加载 profile 指定的路径。
 
 每次升级由管理员按以下顺序操作：
 
 1. 核对新发行清单的预期 SHA-256 和每个文件的摘要。用 root 把完整新版安装到新的摘要目录，并保留发行清单。先保留旧目录和旧 profile。
 2. 安装匹配新版本确切路径的 AppArmor profile，用 `apparmor_parser -r /etc/apparmor.d/cindy-host-chromium-<摘要>` 加载。保持全局 `kernel.apparmor_restrict_unprivileged_userns=1`。
-3. 在启动的机器上运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium <摘要>`。它检查 `ldd` 没有缺库和全局限制仍开启，再用发行包内的 Node 和 Playwright，以用户命名空间沙箱启动 Chromium，在时限内打开测试页、读取文字、截图并关闭浏览器。发布 Host 镜像前，必须在一次性克隆上以该服务用户运行此命令，三项全部通过后才可发布。
+3. 分别在国内版和国际版的一次性克隆机上运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium <对应区域摘要>`。它检查 `ldd` 没有缺库和全局限制仍开启，再用对应发行包内的 Node 和 Playwright，以用户命名空间沙箱启动 Chromium，在时限内打开测试页、读取文字、截图并关闭浏览器。两个区域都通过后才可发布。
 4. 切换服务到新发行目录。如果服务单独配置 Chromium 路径，同时切换到对应的已校验版本。确认新服务和沙箱正常后，卸载旧 profile 并清理旧目录。失败时保持或切回旧版本。
 
 ## 首次开机验收
 
-- **Host**。从购买者自己的设备列表打开新 Host，让它执行一条命令、创建并回读文件。重启后确认同一个设备身份回到在线状态，已有登录仍可用。
+- **Host**。从购买者自己的设备列表打开新 Host，让它执行一条命令、创建并回读文件。重启后确认同一个设备身份回到在线状态，已有登录仍可用。`journalctl --user -u cindy-cloud-host` 中登录命令带的 `--region=` 应与交付区域一致。登录成功后几分钟内，`/opt/cindy-cloud-host` 下只剩交付区域的发行包，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个。
 - **桌面**。从同账号手机或电脑连接，确认真实画面、点击、滚动、中文输入和双向文本剪贴板。打开一个 PDF、一个 ZIP 和包含中文及 emoji 的网页。重启后重复连接。
 - **桌面外观**。用新建用户配置验证两种交付分辨率下的 Cindy 壁纸、深色窗口和底栏。依次打开 Cindy、Chrome、文件和终端。修改一次主题或壁纸后重启，确认能保留个人设置。
 - **Chrome**。从 Cindy 或终端使用普通 HTTPS 链接打开默认浏览器，检查 Chrome 正常显示真实网页。再用 Cindy 的浏览器工具打开测试页、读取标题、填写表单和下载文件。用 Firefox 再打开同一页作为备用浏览器验收。首次运行出现的浏览器条款由用户处理。
-- **Cindy 更新**。在桌面终端里取 Cindy 主进程号，运行 `pkcheck --action-id org.freedesktop.policykit.exec --process <进程号>`，应直接返回 0、不要求输入密码。确认 `~/.config/Cindy/auto-update-settings.json`（国际版为 `CindyGlobal`）内容为 `{"autoRelaunchOnIdle": true}`、权限 600。用 `journalctl -u cindy-cloud-desktop-update` 确认首次开机已检查更新：清单版本高于镜像时记录装好的版本，否则记录当前已是最新。客户端发布支持无人值守安装的版本后，再验收空闲时自动装好新版本。
+- **区域与 Cindy 更新**。登录之前 `~/.local/opt` 下两套都在；Cindy 登录成功后几分钟内只剩交付区域的 `cindy-cn` 或 `cindy-global`，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个，`~/.config` 下的用户数据不变。确认 Cindy 进程从它的 `releases/` 下运行且沙箱正常（没有 `--no-sandbox`，启动日志里没有 SUID sandbox 报错）。确认 `~/.config/Cindy/auto-update-settings.json`（国际版为 `CindyGlobal`）内容为 `{"autoRelaunchOnIdle": true}`、权限 600。用 `journalctl -u cindy-cloud-desktop-update` 确认首次开机已检查该区域的更新：清单版本高于镜像时记录装好的版本，否则记录当前已是最新。在「设置 → 关于」里应能看到空闲时自动安装更新的开关，再验收空闲时自动装好新版本。
 - **权限与隔离**。确认购买者能操作、其他账号访问失败。撤销远程控制后复测。断开后再连接，确认服务恢复和输入状态正常。检查镜像克隆中没有构建账号、浏览器历史、已有设备身份或调试端口。
 - **交付耗时**。记录从开通到设备可用、首次打开桌面和浏览器的耗时。首次可用以用户能连接、完成操作为准。
 
