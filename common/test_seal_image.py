@@ -11,6 +11,21 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def ufw_rules(prefix, *extra_rules, ssh=True):
+    return "\n".join([
+        "*filter",
+        f":{prefix}-user-input - [0:0]",
+        f":{prefix}-user-limit-accept - [0:0]",
+        "### RULES ###",
+        *([f"-A {prefix}-user-input -p tcp --dport 22 -j ACCEPT"] if ssh else []),
+        *extra_rules,
+        "### END RULES ###",
+        f"-A {prefix}-user-limit-accept -j ACCEPT",
+        "COMMIT",
+        "",
+    ])
+
+
 def write_valid_baseline(root):
     def write(name, data="fixture"):
         path = root / name
@@ -21,10 +36,8 @@ def write_valid_baseline(root):
     write("etc/shadow", "root:*:19000:0:99999:7:::\nubuntu:*:19000:0:99999:7:::\n")
     write("etc/ufw/ufw.conf", "ENABLED=yes\nLOGLEVEL=low\n")
     write("etc/default/ufw", 'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n')
-    write(
-        "etc/ufw/user.rules",
-        "*filter\n:ufw-user-input - [0:0]\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\nCOMMIT\n",
-    )
+    write("etc/ufw/user.rules", ufw_rules("ufw"))
+    write("etc/ufw/user6.rules", ufw_rules("ufw6"))
     wants = root / "etc/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
     link = wants / "ufw.service"
@@ -118,7 +131,8 @@ class SealImageTest(unittest.TestCase):
                 'DEFAULT_INPUT_POLICY="ACCEPT"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n',
                 "default policy",
             ),
-            ("ufw missing ssh 22", "etc/ufw/user.rules", "*filter\n:ufw-user-input - [0:0]\nCOMMIT\n", "TCP 22"),
+            ("ufw missing IPv4 SSH", "etc/ufw/user.rules", ufw_rules("ufw", ssh=False), "TCP 22"),
+            ("ufw missing IPv6 SSH", "etc/ufw/user6.rules", ufw_rules("ufw6", ssh=False), "TCP 22"),
         ]
         for label, rel, content, pattern in cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
@@ -151,3 +165,20 @@ class SealImageTest(unittest.TestCase):
             link.symlink_to("/lib/systemd/system/ufw.service")
             module.seal(root)
             self.assertEqual(os.readlink(link), "/lib/systemd/system/ufw.service")
+
+    def test_refuses_extra_ufw_inbound_rules_before_sealing(self):
+        for filename, prefix in (("user.rules", "ufw"), ("user6.rules", "ufw6")):
+            for rule in (
+                f"-A {prefix}-user-input -p tcp --dport 8080 -j ACCEPT",
+                f"-A {prefix}-user-input -j {prefix}-user-limit-accept",
+                "-I INPUT -j ACCEPT",
+            ):
+                with self.subTest(filename=filename, rule=rule), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp).resolve()
+                    write = write_valid_baseline(root)
+                    write("etc/systemd/user/cindy-cloud-host.service")
+                    host_key = write("etc/ssh/ssh_host_ed25519_key")
+                    write(f"etc/ufw/{filename}", ufw_rules(prefix, rule))
+                    with self.assertRaisesRegex(ValueError, filename):
+                        module.seal(root)
+                    self.assertTrue(host_key.exists())
