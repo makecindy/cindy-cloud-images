@@ -109,6 +109,27 @@ The writer removes control characters, limits the name to the 64 code units acce
 
 This recipe does not fetch cloud metadata. On a tested lightweight cloud instance, the instance-name metadata endpoint returned a machine-generated identifier rather than the name chosen at provisioning. Metadata could become an optional source for a provider that demonstrably preserves the chosen name. Cindy Host itself does not call metadata endpoints.
 
+## Update a delivered Host
+
+A delivered Host can move to a new release without reinstalling or losing data. When the owner asks for an update from their own Cindy, the delivery service runs `host/update-host.py` as root on that machine through the cloud provider's automation agent:
+
+1. Download the release, check the archive digest and every file in its inventory, and install the release next to the running one.
+2. Install what the release needs from the image (Chromium AppArmor profile, helper scripts, owner-only sshd settings, SSH access gate) and run the sandboxed Chromium check as the service user. Up to here the running Host is untouched.
+3. Stop the Host, back up `~/.config/CindyHost`, point the service at the new release and start it.
+4. Keep it only if the service stays up, its runtime is ready and it is back online on Device Link; otherwise restore the previous release and the backed-up data.
+
+A Host running a task is not stopped unless `--force` is given. `--rollback` returns to the release and data from before the last update; data written since then is kept under `/var/backups/cindy-cloud-host/`. The machine keeps the current and the previous release.
+
+`host/build-update-command.py` packs the updater and the files it uses into one self-contained shell command, within the automation agent's 64 KiB limit after Base64, so the machine downloads only the release:
+
+```sh
+python3 host/build-update-command.py --output update.sh -- \
+  --archive "$HOST_ARCHIVE_URL" --archive-sha256 "$ARCHIVE_SHA256" \
+  --inventory-sha256 "$INVENTORY_SHA256"
+```
+
+The last line of output is `CINDY_HOST_UPDATE_RESULT {json}`; exit codes are listed in `EXIT` in `host/update-host.py`.
+
 ## Seal and verify
 
 For either edition, seal the **powered-off image** on the separate machine. Use a fresh build disk exclusively for this operation.
@@ -123,7 +144,7 @@ Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which C
 
 ```text
 desktop/   Desktop image: installer, first-boot activation and update, XFCE appearance
-host/      Host image: release installer and per-instance keyring setup
+host/      Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
 common/    Shared by both images: offline sealing and the SSH access gate
 docs/      Readiness checklist and builder maintenance
 ```

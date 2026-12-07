@@ -1,0 +1,319 @@
+from contextlib import redirect_stderr, redirect_stdout
+import base64
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory, mkdtemp
+import unittest
+from unittest.mock import patch
+
+HOST = Path(__file__).resolve().parent
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, HOST / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+updater = load("update_host", "update-host.py")
+builder = load("build_update_command", "build-update-command.py")
+
+OLD = "b" * 64
+GROUP = "user.slice/user-1000.slice/user@1000.service/app.slice/cindy-cloud-host.service"
+OLD_UNIT = f"""[Unit]
+Description=Cindy Cloud Host
+ConditionUser=ubuntu
+After=dbus.service
+[Service]
+WorkingDirectory=%h
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStartPre=/usr/local/lib/cindy-cloud-host/keyring
+ExecStartPre=/opt/cindy-cloud-host/{OLD}/cindy-host login --cloud-guest
+ExecStart=/opt/cindy-cloud-host/{OLD}/cindy-host serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+[Install]
+WantedBy=default.target
+"""
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+class FakeSystem:
+    """The commands update-host.py runs, acting on a scratch root."""
+
+    def __init__(self, root):
+        self.root = root
+        self.calls = []
+        self.running = OLD
+        self.pid = 100
+        self.healthy = {OLD}
+        self.on_start = {}
+        self.chromium_status = 0
+        self.extra_processes = []
+        self.write_cgroup()
+
+    def write_cgroup(self):
+        procs = self.root / "sys/fs/cgroup" / GROUP / "cgroup.procs"
+        procs.parent.mkdir(parents=True, exist_ok=True)
+        pids = [str(self.pid), "200", *(str(300 + i) for i in range(len(self.extra_processes)))]
+        procs.write_text("\n".join(pids) + "\n")
+        for pid, name in [(self.pid, "node"), (200, "gnome-keyring-d"),
+                          *((300 + i, n) for i, n in enumerate(self.extra_processes))]:
+            comm = self.root / "proc" / str(pid) / "comm"
+            comm.parent.mkdir(parents=True, exist_ok=True)
+            comm.write_text(name + "\n")
+
+    def __call__(self, argv, timeout):
+        if argv[0] == "runuser":
+            argv = argv[argv.index("HOME=/home/ubuntu") + 1:]
+        self.calls.append(argv)
+        ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")  # noqa: E731
+        service = "cindy-cloud-host.service"
+        if argv[:2] == ["systemctl", "--user"]:
+            action = argv[2:]
+            if action == ["show", "-p", "MainPID", "-p", "ControlGroup", service]:
+                return ok(f"MainPID={self.pid}\nControlGroup=/{GROUP}\n")
+            if action == ["show", "-p", "MainPID", "--value", service]:
+                return ok(f"{self.pid}\n")
+            if action == ["stop", service]:
+                self.running = None
+                return ok()
+            if action == ["start", "--no-block", service]:
+                unit = (self.root / "etc/systemd/user" / service).read_text()
+                self.running = updater.SERVE.findall(unit)[0]
+                self.pid += 1
+                self.write_cgroup()
+                self.on_start.get(self.running, lambda: None)()
+                if self.running in self.healthy:
+                    log = self.root / updater.DATA / "cn/logs/main-2026-12-07.log"
+                    with log.open("a") as out:
+                        out.write("[INFO ] [host-device-link] device-link online (protocol=v1)\n")
+                return ok()
+            if action == ["is-active", service]:
+                return ok("active\n" if self.running else "inactive\n")
+            if action == ["daemon-reload"]:
+                return ok()
+        if argv[0].startswith("/opt/cindy-cloud-host/") and argv[1:] == ["status", "--json"]:
+            ready = self.running is not None and argv[0].split("/")[3] == self.running
+            return ok(json.dumps({"running": ready, "runtime": {"state": "ready"}}) + "\n")
+        if argv[0] == "/usr/local/lib/cindy-cloud-host/check-chromium":
+            return subprocess.CompletedProcess(argv, self.chromium_status, "", "sandbox failed")
+        if argv[:2] == ["cp", "-a"]:
+            shutil.copytree(argv[3], argv[4], symlinks=True)
+            return ok()
+        if argv[0] in ("sshd", "apparmor_parser") or argv[0] == "systemctl":
+            return ok()
+        raise AssertionError(f"unexpected command {argv}")
+
+    def ran(self, *argv):
+        return list(argv) in self.calls
+
+
+def release_archive(work, version="0.1.160"):
+    name = f"cindy-host-{version}-linux-x64-cn"
+    release = work / name
+    (release / "bin").mkdir(parents=True)
+    (release / "release.json").write_text(json.dumps(dict(
+        version=version, region="cn", platform="linux", arch="x64",
+        chromiumExecutable="resources/chromium/chrome")))
+    (release / "resources/chromium").mkdir(parents=True)
+    for file in ("cindy-host", "bin/node", "bin/host.mjs", "resources/chromium/chrome"):
+        (release / file).write_text("#!/bin/sh\nexit 0\n")
+        (release / file).chmod(0o755)
+    sums = {str(p.relative_to(release)): updater.image.digest(p) for p in release.rglob("*") if p.is_file()}
+    (release / "SHA256SUMS.json").write_text(json.dumps(sums))
+    inventory = updater.image.digest(release / "SHA256SUMS.json")
+    archive = work / f"{name}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(release, arcname=name)
+    shutil.rmtree(release)
+    return archive, updater.image.digest(archive), inventory
+
+
+def machine_root(root):
+    (root / "etc/systemd/user").mkdir(parents=True)
+    (root / "etc/systemd/user/cindy-cloud-host.service").write_text(OLD_UNIT)
+    old = root / updater.RELEASES / OLD
+    old.mkdir(parents=True)
+    (old / "cindy-host").write_text("#!/bin/sh\n")
+    (old / "release.json").write_text(json.dumps(dict(version="0.1.146", region="cn", arch="x64")))
+    logs = root / updater.DATA / "cn/logs"
+    logs.mkdir(parents=True)
+    # An earlier start already logged the phrase; only lines after the switch may count.
+    (logs / "main-2026-12-07.log").write_text("[INFO ] device-link online (protocol=v1)\n")
+    (root / updater.DATA / "cn/state.db").write_text("old-data")
+    (root / "run/lock").mkdir(parents=True)
+
+
+@patch.object(updater.image, "require_root_protected", lambda root, path: None)
+class UpdateHostTest(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.root = self.work / "root"
+        machine_root(self.root)
+        self.archive, self.archive_sha, self.inventory = release_archive(self.work)
+        self.system = FakeSystem(self.root)
+        self.system.healthy = {OLD, self.inventory}
+        self.clock = Clock()
+        self.machine = updater.Machine(self.root, run=self.system, uid=1000,
+                                       sleep=self.clock.sleep, clock=self.clock.monotonic)
+
+    def run_update(self, *extra, archive_sha=None, inventory=None):
+        args = ["--archive", str(self.archive), "--archive-sha256", archive_sha or self.archive_sha,
+                "--inventory-sha256", inventory or self.inventory, *extra]
+        return self.invoke(args)
+
+    def invoke(self, args):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            status = updater.main(args, machine=self.machine)
+        line = out.getvalue().strip().splitlines()[-1]
+        self.assertTrue(line.startswith("CINDY_HOST_UPDATE_RESULT "))
+        return status, json.loads(line.split(" ", 1)[1])
+
+    def unit(self):
+        return (self.root / updater.UNIT).read_text()
+
+    def data(self):
+        return (self.root / updater.DATA / "cn/state.db").read_text()
+
+    def test_update_switches_release_and_keeps_the_previous_one(self):
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertEqual((report["from"]["version"], report["to"]["version"]), ("0.1.146", "0.1.160"))
+        self.assertEqual(self.system.running, self.inventory)
+        self.assertIn(f"ExecStart=/opt/cindy-cloud-host/{self.inventory}/cindy-host serve", self.unit())
+        self.assertIn("EnvironmentFile=-/etc/cindy-cloud-host/device-name.env", self.unit())
+        self.assertTrue((self.root / updater.RELEASES / OLD / "cindy-host").is_file())
+        self.assertTrue((self.root / f"etc/apparmor.d/cindy-host-chromium-{self.inventory}").is_file())
+        self.assertIn("ExposeAuthInfo yes", (self.root / updater.SSHD).read_text())
+        self.assertTrue((self.root / "etc/systemd/system/cindy-ssh-access-gate.service").is_file())
+        state = json.loads((self.root / updater.STATE).read_text())
+        self.assertEqual((state["phase"], state["previous"]), ("done", OLD))
+        backup = self.root / state["backup"]
+        self.assertEqual((backup / "CindyHost/cn/state.db").read_text(), "old-data")
+        self.assertEqual((backup / "cindy-cloud-host.service").read_text(), OLD_UNIT)
+        self.assertFalse((self.root / updater.CACHE).exists())
+        self.assertTrue(self.system.ran("apparmor_parser", "-r",
+                                        f"/etc/apparmor.d/cindy-host-chromium-{self.inventory}"))
+
+    def test_release_that_does_not_come_online_restores_previous_release_and_data(self):
+        self.system.healthy = {OLD}
+        migrate = lambda: (self.root / updater.DATA / "cn/state.db").write_text("migrated")  # noqa: E731
+        self.system.on_start[self.inventory] = migrate
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (5, "rolled-back"))
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.assertEqual(self.system.running, OLD)
+        self.assertEqual(self.data(), "old-data")
+        aside = [p for p in (self.root / updater.BACKUPS).iterdir() if "-failed-" in p.name]
+        self.assertEqual((aside[0] / "CindyHost/cn/state.db").read_text(), "migrated")
+        self.assertEqual(json.loads((self.root / updater.STATE).read_text())["phase"], "rolled-back")
+
+    def test_previous_release_that_does_not_come_back_needs_a_person(self):
+        self.system.healthy = set()
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (6, "failed"))
+        self.assertEqual(self.unit(), OLD_UNIT)
+
+    def test_busy_host_is_left_alone(self):
+        self.system.extra_processes = ["claude"]
+        self.system.write_cgroup()
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"], report["busy"]), (3, "busy", ["claude"]))
+        self.assertFalse((self.root / updater.RELEASES / self.inventory).exists())
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+
+    def test_force_updates_a_busy_host(self):
+        self.system.extra_processes = ["claude"]
+        self.system.write_cgroup()
+        status, report = self.run_update("--force")
+        self.assertEqual((status, report["result"]), (0, "updated"))
+
+    def test_archive_with_wrong_digest_changes_nothing(self):
+        status, report = self.run_update(archive_sha="0" * 64)
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertFalse((self.root / updater.RELEASES / self.inventory).exists())
+        self.assertEqual(self.unit(), OLD_UNIT)
+
+    def test_release_not_matching_its_pin_changes_nothing(self):
+        status, report = self.run_update(inventory="c" * 64)
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertIn("verification", report["message"])
+        self.assertEqual(self.unit(), OLD_UNIT)
+
+    def test_failed_chromium_check_keeps_the_running_host(self):
+        self.system.chromium_status = 1
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+
+    def test_running_release_is_already_current(self):
+        status, report = self.run_update(inventory=OLD)
+        self.assertEqual((status, report["result"]), (0, "already-current"))
+        self.assertEqual(self.system.calls, [])
+
+    def test_rollback_on_request_returns_to_previous_release_and_data(self):
+        self.assertEqual(self.run_update()[0], 0)
+        (self.root / updater.DATA / "cn/state.db").write_text("new-data")
+        status, report = self.invoke(["--rollback"])
+        self.assertEqual((status, report["result"]), (0, "rolled-back-on-request"))
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.assertEqual(self.system.running, OLD)
+        self.assertEqual(self.data(), "old-data")
+        aside = [p for p in (self.root / updater.BACKUPS).iterdir() if "-replaced-" in p.name]
+        self.assertEqual((aside[0] / "CindyHost/cn/state.db").read_text(), "new-data")
+        self.assertEqual(self.invoke(["--rollback"])[1]["result"], "not-changed")
+
+    def test_unfinished_update_must_be_rolled_back_first(self):
+        updater.save_state(self.machine, phase="switching", previous=OLD, current="c" * 64, backup="x")
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertIn("--rollback", report["message"])
+
+
+class UpdateCommandTest(unittest.TestCase):
+    def test_command_fits_the_automation_agent_and_carries_the_helpers(self):
+        text = builder.command(["--archive", "https://example.invalid/a b.tar.gz"], commit="abc")
+        self.assertLessEqual(len(base64.b64encode(text.encode())), builder.LIMIT)
+        self.assertIn("'https://example.invalid/a b.tar.gz'", text)
+        self.assertIn("CINDY_IMAGE_COMMIT=abc", text)
+        encoded = text.split("<<'CINDY_HOST_UPDATE_BUNDLE'\n", 1)[1].split("CINDY_HOST_UPDATE_BUNDLE", 1)[0]
+        data = base64.b64decode(encoded)
+        self.assertIn(hashlib.sha256(data).hexdigest(), text)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            self.assertEqual(sorted(tar.getnames()), sorted(builder.FILES))
+        self.assertEqual(builder.bundle(), builder.bundle())
+
+    @unittest.skipUnless(shutil.which("sha256sum") and shutil.which("base64"), "needs GNU coreutils")
+    def test_command_runs_the_bundled_updater(self):
+        with TemporaryDirectory() as work:
+            script = Path(work) / "update.sh"
+            script.write_text(builder.command(["--help"], commit="abc"))
+            result = subprocess.run(["sh", str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--rollback", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
