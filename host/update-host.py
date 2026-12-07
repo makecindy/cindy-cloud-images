@@ -7,9 +7,10 @@ docs/cindy-readiness.md:
 
 1. Download the release archive and check its digest, then install the release next to the running
    one, checking every file against the pinned inventory.
-2. Install what the release needs from the image (Chromium AppArmor profile, helper scripts,
-   owner-only sshd settings, SSH access gate), then run the sandboxed Chromium check as the service
-   user. Up to here the running Host is untouched.
+2. Install what the release needs from the image: system packages the image recipe lists but an
+   older image lacks, the Chromium AppArmor profile, helper scripts, owner-only sshd settings and the
+   SSH access gate. Then run the sandboxed Chromium check as the service user. Up to here the
+   running Host is untouched.
 3. Stop the Host, back up its data, point the service at the new release and start it.
 4. Keep it only when the service stays up, its runtime is ready and it is back online on Device Link.
    Otherwise put back the previous release and the backed-up data.
@@ -250,6 +251,33 @@ def extract(archive, into):
     return found[0]
 
 
+def host_packages():
+    """The packages host/install-host-dependencies.sh installs on the image builder (one list)."""
+    block = (HERE / "install-host-dependencies.sh").read_text().split("--no-install-recommends", 1)[1]
+    names = []
+    for line in block.splitlines():
+        names += line.replace("\\", " ").split()
+        if not line.rstrip().endswith("\\"):
+            break
+    return names
+
+
+def install_missing_packages(m):
+    """Images built before a package joined the recipe lack it (0.1.146 Hosts lack Chromium's
+    libasound2t64 and libgbm1). Installs only what is missing; nothing is upgraded or removed."""
+    missing = [name for name in host_packages()
+               if "install ok installed" not in m.run(["dpkg-query", "-W", "-f=${Status}", name]).stdout]
+    if not missing:
+        return []
+    log("Installing missing system packages: " + " ".join(missing))
+    apt = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "DPkg::Lock::Timeout=180"]
+    if m.run([*apt, "update"], timeout=600).returncode != 0:
+        log("apt-get update reported errors; trying the install with the current lists")
+    must(m.run([*apt, "install", "-y", "--no-install-recommends", *missing], timeout=900),
+         "Installing system packages")
+    return missing
+
+
 def install_support(m, inventory):
     sshd = m.path(SSHD)
     before = sshd.read_text() if sshd.is_file() and not sshd.is_symlink() else None
@@ -295,8 +323,10 @@ def prepare(m, source, archive_sha256, inventory, edition, arch):
     finally:
         shutil.rmtree(cache, ignore_errors=True)
     log("Installing the image support files and checking sandboxed Chromium")
+    packages = install_missing_packages(m)
     install_support(m, inventory)
     check_chromium(m, inventory)
+    return packages
 
 
 # ---- switching ----------------------------------------------------------------------------------
@@ -418,7 +448,7 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
                 "from": origin, "to": origin}
     refuse_if_busy(m, force)
     try:
-        prepare(m, source, archive_sha256, inventory, edition, arch)
+        packages = prepare(m, source, archive_sha256, inventory, edition, arch)
     except (RuntimeError, OSError, ValueError) as error:
         raise Stop("not-changed", str(error))
     target = describe(m, inventory)
@@ -442,7 +472,7 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
             save_state(m, phase="done", previous=current, current=inventory, backup=relative)
             prune(m, {current, inventory}, relative)
             return {"result": "updated", "message": "The Host runs the new release",
-                    "from": origin, "to": target}
+                    "from": origin, "to": target, "installedPackages": packages}
         failure = "the new release did not come back online"
     except Exception as error:  # noqa: BLE001 - whatever failed, the previous release goes back
         failure = str(error)

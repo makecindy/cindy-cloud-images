@@ -24,6 +24,7 @@ FILES = {
     "update-host.py": HOST / "update-host.py",
     "prepare-host-image.py": HOST / "prepare-host-image.py",
     "host-keyring.sh": HOST / "host-keyring.sh",
+    "install-host-dependencies.sh": HOST / "install-host-dependencies.sh",
     "set-device-name.py": HOST / "set-device-name.py",
     "check-host-chromium.sh": HOST / "check-host-chromium.sh",
     "ssh_access_gate.py": HOST.parent / "common" / "ssh_access_gate.py",

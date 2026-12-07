@@ -68,6 +68,8 @@ class FakeSystem:
         self.on_start = {}
         self.chromium_status = 0
         self.extra_processes = []
+        self.missing_packages = set()
+        self.apt_status = 0
         self.write_cgroup()
 
     def write_cgroup(self):
@@ -115,7 +117,18 @@ class FakeSystem:
             ready = self.running is not None and argv[0].split("/")[3] == self.running
             return ok(json.dumps({"running": ready, "runtime": {"state": "ready"}}) + "\n")
         if argv[0] == "/usr/local/lib/cindy-cloud-host/check-chromium":
-            return subprocess.CompletedProcess(argv, self.chromium_status, "", "sandbox failed")
+            lacking = self.missing_packages & {"libasound2t64", "libgbm1"}
+            return subprocess.CompletedProcess(argv, 1 if lacking else self.chromium_status, "", "sandbox failed")
+        if argv[0] == "dpkg-query":
+            if argv[-1] in self.missing_packages:
+                return subprocess.CompletedProcess(argv, 1, "", "no packages found")
+            return ok("install ok installed")
+        if argv[:3] == ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]:
+            if "install" in argv:
+                if self.apt_status:
+                    return subprocess.CompletedProcess(argv, self.apt_status, "", "E: Unable to fetch")
+                self.missing_packages -= set(argv[argv.index("--no-install-recommends") + 1:])
+            return ok()
         if argv[:2] == ["cp", "-a"]:
             shutil.copytree(argv[3], argv[4], symlinks=True)
             return ok()
@@ -215,6 +228,33 @@ class UpdateHostTest(unittest.TestCase):
         self.assertFalse((self.root / updater.CACHE).exists())
         self.assertTrue(self.system.ran("apparmor_parser", "-r",
                                         f"/etc/apparmor.d/cindy-host-chromium-{self.inventory}"))
+        self.assertEqual(report["installedPackages"], [])
+        self.assertFalse(any(call[0] == "env" for call in self.system.calls))
+
+    def test_packages_an_older_image_lacks_are_installed_before_the_switch(self):
+        self.system.missing_packages = {"libgbm1", "libasound2t64"}
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertEqual(report["installedPackages"], ["libasound2t64", "libgbm1"])
+        install = next(i for i, call in enumerate(self.system.calls) if "install" in call)
+        stop = self.system.calls.index(["systemctl", "--user", "stop", "cindy-cloud-host.service"])
+        self.assertLess(install, stop)
+        self.assertEqual(self.system.calls[install][-2:], ["libasound2t64", "libgbm1"])
+
+    def test_failed_package_install_keeps_the_running_host(self):
+        self.system.missing_packages = {"libgbm1"}
+        self.system.apt_status = 100
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertIn("system packages", report["message"])
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+
+    def test_package_list_is_the_image_recipe(self):
+        packages = updater.host_packages()
+        self.assertEqual((packages[0], packages[-1], len(packages)), ("apparmor", "libxrandr2", 28))
+        self.assertIn("libgbm1", packages)
+        self.assertFalse([name for name in packages if name.startswith("-") or "\\" in name])
 
     def test_release_that_does_not_come_online_restores_previous_release_and_data(self):
         self.system.healthy = {OLD}
