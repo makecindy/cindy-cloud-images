@@ -75,6 +75,7 @@ class FakeSystem:
         self.stops = 0
         self.interrupt_copy = False
         self.ssh_reload_status = 0
+        self.online_while_stopping = False
         self.write_cgroup()
 
     def write_cgroup(self):
@@ -105,6 +106,8 @@ class FakeSystem:
                 if self.stops > 1 and self.failing_stops:
                     self.failing_stops -= 1
                     return subprocess.CompletedProcess(argv, 1, "", "Job timed out")
+                if self.online_while_stopping and self.running:
+                    self.log_online()  # the old Host reconnected just before it stopped
                 self.running = None
                 return ok()
             if action == ["start", "--no-block", service]:
@@ -114,9 +117,7 @@ class FakeSystem:
                 self.write_cgroup()
                 self.on_start.get(self.running, lambda: None)()
                 if self.running in self.healthy:
-                    log = self.root / updater.DATA / "cn/logs/main-2026-12-07.log"
-                    with log.open("a") as out:
-                        out.write("[INFO ] [host-device-link] device-link online (protocol=v1)\n")
+                    self.log_online()
                 return ok()
             if action == ["is-active", service]:
                 return ok("active\n" if self.running else "inactive\n")
@@ -152,6 +153,10 @@ class FakeSystem:
         if argv[0] in ("sshd", "apparmor_parser") or argv[0] == "systemctl":
             return ok()
         raise AssertionError(f"unexpected command {argv}")
+
+    def log_online(self):
+        with (self.root / updater.DATA / "cn/logs/main-2026-12-07.log").open("a") as out:
+            out.write("[INFO ] [host-device-link] device-link online (protocol=v1)\n")
 
     def ran(self, *argv):
         return list(argv) in self.calls
@@ -304,6 +309,13 @@ class UpdateHostTest(unittest.TestCase):
         aside = [p for p in (self.root / updater.BACKUPS).iterdir() if "-failed-" in p.name]
         self.assertEqual((aside[0] / "CindyHost/cn/state.db").read_text(), "migrated")
         self.assertEqual(json.loads((self.root / updater.STATE).read_text())["phase"], "rolled-back")
+
+    def test_old_host_coming_online_while_stopping_does_not_count_for_the_new_release(self):
+        self.system.healthy = {OLD}
+        self.system.online_while_stopping = True
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (5, "rolled-back"))
+        self.assertEqual(self.unit(), OLD_UNIT)
 
     def test_previous_release_that_does_not_come_back_needs_a_person(self):
         self.system.healthy = set()
