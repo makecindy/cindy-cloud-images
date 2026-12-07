@@ -481,7 +481,6 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
     refuse_if_busy(m, force)
 
     log(f"Switching the Host from {origin['version']} to {target['version']}")
-    marks = log_marks(m, edition)
     try:
         backup = new_backup_dir(m, current[:12])
         (backup / "cindy-cloud-host.service").write_bytes(unit_content)
@@ -495,6 +494,8 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
     failure = None
     try:
         stop_host(m)
+        # Taken once the old Host has stopped, so only the new release's lines can show it online.
+        marks = log_marks(m, edition)
         if data.exists():
             copy_tree(m, data, backup / "CindyHost")
         save_state(m, **switching, backupComplete=True)
