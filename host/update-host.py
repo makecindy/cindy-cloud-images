@@ -8,10 +8,12 @@ docs/cindy-readiness.md:
 1. Download the release archive and check its digest, then install the release next to the running
    one, checking every file against the pinned inventory.
 2. Install what the release needs from the image: system packages the image recipe lists but an
-   older image lacks, the Chromium AppArmor profile, helper scripts, owner-only sshd settings and the
-   SSH access gate. Then run the sandboxed Chromium check as the service user. Up to here the
-   running Host is untouched.
-3. Stop the Host, back up its data, point the service at the new release and start it.
+   older image lacks (with the dependency upgrades APT needs for them, never a removal), the
+   Chromium AppArmor profile, helper scripts, owner-only sshd settings and the SSH access gate.
+   Then run the sandboxed Chromium check as the service user. Up to here the running Host is
+   untouched.
+3. Record the update, stop the Host, back up its data, point the service at the new release and
+   start it. An update interrupted from here on can always be undone with --rollback.
 4. Keep it only when the service stays up, its runtime is ready and it is back online on Device Link.
    Otherwise put back the previous release and the backed-up data.
 
@@ -264,18 +266,27 @@ def host_packages():
 
 def install_missing_packages(m):
     """Images built before a package joined the recipe lack it (0.1.146 Hosts lack Chromium's
-    libasound2t64 and libgbm1). Installs only what is missing; nothing is upgraded or removed."""
+    libasound2t64 and libgbm1). Installs what is missing together with the dependency upgrades APT
+    needs for it (on 0.1.146: libdrm2 and libx11-6 updates), and refuses a plan that removes a package.
+    Returns the installed and upgraded package names."""
     missing = [name for name in host_packages()
                if "install ok installed" not in m.run(["dpkg-query", "-W", "-f=${Status}", name]).stdout]
     if not missing:
-        return []
-    log("Installing missing system packages: " + " ".join(missing))
+        return {"installed": [], "upgraded": []}
     apt = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "DPkg::Lock::Timeout=180"]
     if m.run([*apt, "update"], timeout=600).returncode != 0:
         log("apt-get update reported errors; trying the install with the current lists")
-    must(m.run([*apt, "install", "-y", "--no-install-recommends", *missing], timeout=900),
-         "Installing system packages")
-    return missing
+    command = ["install", "-y", "--no-install-recommends", *missing]
+    plan = must(m.run([*apt, "-s", *command], timeout=300), "Planning the package install")
+    removed = re.findall(r"^Remv (\S+)", plan, re.M)
+    if removed:
+        raise Stop("not-changed", f"Installing {' '.join(missing)} would remove {' '.join(removed)}; "
+                                  "nothing was installed")
+    upgraded = re.findall(r"^Inst (\S+) \[", plan, re.M)
+    log("Installing missing system packages: " + " ".join(missing)
+        + (f" (upgrading {' '.join(upgraded)})" if upgraded else ""))
+    must(m.run([*apt, *command], timeout=900), "Installing system packages")
+    return {"installed": missing, "upgraded": upgraded}
 
 
 def install_support(m, inventory):
@@ -405,8 +416,11 @@ def load_state(m):
 
 
 def put_back(m, inventory, unit_content, backup, edition, aside_label):
-    """Starts `inventory` again with the given unit, restoring the data saved in `backup` if any."""
-    m.user_systemctl("stop", SERVICE, timeout=180)
+    """Starts `inventory` again with the given unit, restoring the data saved in `backup` if any.
+    Changes nothing unless the Host has stopped; the recorded update then stays for --rollback."""
+    if m.user_systemctl("stop", SERVICE, timeout=180).returncode != 0:
+        raise Stop("failed", "Could not stop the Host to put the previous release back; nothing was "
+                             "restored and the update stays recorded for --rollback")
     data = m.path(DATA)
     if backup is not None and (backup / "CindyHost").is_dir():
         aside = new_backup_dir(m, aside_label)
@@ -446,6 +460,10 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
     if inventory == current:
         return {"result": "already-current", "message": "The Host already runs this release",
                 "from": origin, "to": origin}
+    data = m.path(DATA)
+    if data.is_symlink() or (data.exists() and not data.is_dir()):
+        # cp -a would back up the link, not the data it points to.
+        raise Stop("not-changed", "~/.config/CindyHost is not a plain directory; it cannot be backed up")
     refuse_if_busy(m, force)
     try:
         packages = prepare(m, source, archive_sha256, inventory, edition, arch)
@@ -456,26 +474,41 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
 
     log(f"Switching the Host from {origin['version']} to {target['version']}")
     marks = log_marks(m, edition)
-    backup, failure = None, None
     try:
-        stop_host(m)
         backup = new_backup_dir(m, current[:12])
-        if m.path(DATA).exists():
-            copy_tree(m, m.path(DATA), backup / "CindyHost")
         (backup / "cindy-cloud-host.service").write_bytes(unit_content)
         relative = str(backup.relative_to(m.root))
-        save_state(m, phase="switching", previous=current, current=inventory, backup=relative)
+        # Recorded before the Host stops: if this run is killed from here on, --rollback restarts the
+        # previous release, restoring the data only once the backup is complete.
+        switching = dict(phase="switching", previous=current, current=inventory, backup=relative)
+        save_state(m, **switching, backupComplete=False)
+    except OSError as error:
+        raise Stop("not-changed", f"Could not prepare the backup: {error}")
+    failure = None
+    try:
+        stop_host(m)
+        if data.exists():
+            copy_tree(m, data, backup / "CindyHost")
+        save_state(m, **switching, backupComplete=True)
         write_file(m.root, m.path(UNIT), image.unit_text(inventory), 0o644)
         start_host(m)
         log("Waiting for the new Host to come back online")
-        if healthy(m, inventory, edition, marks):
-            save_state(m, phase="done", previous=current, current=inventory, backup=relative)
-            prune(m, {current, inventory}, relative)
-            return {"result": "updated", "message": "The Host runs the new release",
-                    "from": origin, "to": target, "installedPackages": packages}
-        failure = "the new release did not come back online"
+        if not healthy(m, inventory, edition, marks):
+            failure = "the new release did not come back online"
     except Exception as error:  # noqa: BLE001 - whatever failed, the previous release goes back
         failure = str(error)
+
+    if failure is None:
+        save_state(m, phase="done", previous=current, current=inventory, backup=relative,
+                   backupComplete=True)
+        report = {"result": "updated", "message": "The Host runs the new release", "from": origin,
+                  "to": target, "installedPackages": packages["installed"],
+                  "upgradedPackages": packages["upgraded"]}
+        try:
+            prune(m, {current, inventory}, relative)
+        except Exception as error:  # noqa: BLE001 - a failed cleanup never undoes a healthy update
+            report["cleanup"] = f"Removing old releases or backups failed: {error}"
+        return report
 
     log(f"Putting the previous release back: {failure}")
     # The data needs restoring only if the new release may have started; the backup is complete by then.
@@ -502,7 +535,9 @@ def rollback(m, force):
     target = describe(m, previous)
     log(f"Rolling back to {target['version']}; data since the update is kept aside")
     edition = release_metadata(m, previous).get("region")
-    back = put_back(m, previous, saved_unit.read_bytes(), backup, edition, "replaced")
+    # An update interrupted while backing up never switched the service or touched the data.
+    restore = backup if state.get("backupComplete", True) else None
+    back = put_back(m, previous, saved_unit.read_bytes(), restore, edition, "replaced")
     save_state(m, phase="rolled-back", previous=None, current=previous, backup=None)
     if not back:
         raise Stop("failed", "The previous release did not come back online", to=target)

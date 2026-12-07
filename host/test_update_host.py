@@ -70,6 +70,10 @@ class FakeSystem:
         self.extra_processes = []
         self.missing_packages = set()
         self.apt_status = 0
+        self.apt_plan_extra = []
+        self.failing_stops = 0  # stops after the first that fail
+        self.stops = 0
+        self.interrupt_copy = False
         self.write_cgroup()
 
     def write_cgroup(self):
@@ -96,6 +100,10 @@ class FakeSystem:
             if action == ["show", "-p", "MainPID", "--value", service]:
                 return ok(f"{self.pid}\n")
             if action == ["stop", service]:
+                self.stops += 1
+                if self.stops > 1 and self.failing_stops:
+                    self.failing_stops -= 1
+                    return subprocess.CompletedProcess(argv, 1, "", "Job timed out")
                 self.running = None
                 return ok()
             if action == ["start", "--no-block", service]:
@@ -125,11 +133,17 @@ class FakeSystem:
             return ok("install ok installed")
         if argv[:3] == ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]:
             if "install" in argv:
+                names = argv[argv.index("--no-install-recommends") + 1:]
+                if "-s" in argv:
+                    plan = [f"Inst {name} (1.0 Ubuntu:24.04/noble [amd64])" for name in names]
+                    return ok("\n".join([*self.apt_plan_extra, *plan]) + "\n")
                 if self.apt_status:
                     return subprocess.CompletedProcess(argv, self.apt_status, "", "E: Unable to fetch")
-                self.missing_packages -= set(argv[argv.index("--no-install-recommends") + 1:])
+                self.missing_packages -= set(names)
             return ok()
         if argv[:2] == ["cp", "-a"]:
+            if self.interrupt_copy:
+                raise KeyboardInterrupt  # the automation agent killed the run mid-backup
             shutil.copytree(argv[3], argv[4], symlinks=True)
             return ok()
         if argv[0] in ("sshd", "apparmor_parser") or argv[0] == "systemctl":
@@ -228,18 +242,37 @@ class UpdateHostTest(unittest.TestCase):
         self.assertFalse((self.root / updater.CACHE).exists())
         self.assertTrue(self.system.ran("apparmor_parser", "-r",
                                         f"/etc/apparmor.d/cindy-host-chromium-{self.inventory}"))
-        self.assertEqual(report["installedPackages"], [])
+        self.assertEqual((report["installedPackages"], report["upgradedPackages"]), ([], []))
         self.assertFalse(any(call[0] == "env" for call in self.system.calls))
+        self.assertTrue(state["backupComplete"])
 
     def test_packages_an_older_image_lacks_are_installed_before_the_switch(self):
         self.system.missing_packages = {"libgbm1", "libasound2t64"}
         status, report = self.run_update()
         self.assertEqual((status, report["result"]), (0, "updated"))
         self.assertEqual(report["installedPackages"], ["libasound2t64", "libgbm1"])
-        install = next(i for i, call in enumerate(self.system.calls) if "install" in call)
+        installs = [i for i, call in enumerate(self.system.calls) if "install" in call]
+        self.assertIn("-s", self.system.calls[installs[0]])  # planned before installing
+        install = installs[1]
         stop = self.system.calls.index(["systemctl", "--user", "stop", "cindy-cloud-host.service"])
         self.assertLess(install, stop)
         self.assertEqual(self.system.calls[install][-2:], ["libasound2t64", "libgbm1"])
+
+    def test_dependency_upgrades_the_packages_need_are_reported(self):
+        self.system.missing_packages = {"libgbm1"}
+        self.system.apt_plan_extra = ["Inst libdrm2 [2.4.125-1] (2.4.125-2 Ubuntu:24.04/noble-updates [amd64])"]
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertEqual((report["installedPackages"], report["upgradedPackages"]), (["libgbm1"], ["libdrm2"]))
+
+    def test_package_plan_that_removes_a_package_changes_nothing(self):
+        self.system.missing_packages = {"libgbm1"}
+        self.system.apt_plan_extra = ["Remv libegl-mesa0 [24.0.5-1]"]
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertIn("libegl-mesa0", report["message"])
+        self.assertFalse([call for call in self.system.calls if "install" in call and "-s" not in call])
+        self.assertEqual(self.unit(), OLD_UNIT)
 
     def test_failed_package_install_keeps_the_running_host(self):
         self.system.missing_packages = {"libgbm1"}
@@ -307,6 +340,53 @@ class UpdateHostTest(unittest.TestCase):
         self.assertEqual((status, report["result"]), (4, "not-changed"))
         self.assertEqual(self.unit(), OLD_UNIT)
         self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+
+    def test_linked_data_directory_changes_nothing(self):
+        data = self.root / updater.DATA
+        moved = self.work / "elsewhere"
+        shutil.move(str(data), str(moved))
+        data.symlink_to(moved)
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+
+    def test_update_interrupted_while_backing_up_can_be_rolled_back(self):
+        self.system.interrupt_copy = True
+        with self.assertRaises(KeyboardInterrupt), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            updater.main(["--archive", str(self.archive), "--archive-sha256", self.archive_sha,
+                          "--inventory-sha256", self.inventory], machine=self.machine)
+        state = json.loads((self.root / updater.STATE).read_text())
+        self.assertEqual((state["phase"], state["previous"], state["backupComplete"]), ("switching", OLD, False))
+        self.assertIsNone(self.system.running)  # the Host was left stopped
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.system.interrupt_copy = False
+        self.assertEqual(self.run_update()[1]["result"], "not-changed")  # must roll back first
+        status, report = self.invoke(["--rollback"])
+        self.assertEqual((status, report["result"]), (0, "rolled-back-on-request"))
+        self.assertEqual(self.system.running, OLD)
+        self.assertEqual(self.data(), "old-data")
+        self.assertFalse([p for p in (self.root / updater.BACKUPS).iterdir() if "-replaced-" in p.name])
+
+    def test_host_that_will_not_stop_is_not_restored_over(self):
+        self.system.healthy = {OLD}
+        self.system.on_start[self.inventory] = lambda: (self.root / updater.DATA / "cn/state.db").write_text("migrated")
+        self.system.failing_stops = 1
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (6, "failed"))
+        self.assertEqual(self.data(), "migrated")  # nothing moved while the Host may still run
+        self.assertFalse([p for p in (self.root / updater.BACKUPS).iterdir() if "-failed-" in p.name])
+        state = json.loads((self.root / updater.STATE).read_text())
+        self.assertEqual((state["phase"], state["backupComplete"]), ("switching", True))
+        status, report = self.invoke(["--rollback"])
+        self.assertEqual((status, report["result"]), (0, "rolled-back-on-request"))
+        self.assertEqual((self.unit(), self.data()), (OLD_UNIT, "old-data"))
+
+    def test_failed_cleanup_keeps_the_healthy_update(self):
+        with patch.object(updater, "prune", side_effect=OSError("read-only file system")):
+            status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertIn("read-only file system", report["cleanup"])
+        self.assertEqual(self.system.running, self.inventory)
 
     def test_running_release_is_already_current(self):
         status, report = self.run_update(inventory=OLD)

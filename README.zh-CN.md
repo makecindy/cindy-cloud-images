@@ -110,11 +110,11 @@ sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE
 已交付的 Host 不用重装、不清数据，也能换成新版本。机主在自己的 Cindy 里点更新后，交付服务通过云厂商的自动化助手，以 root 在那台机器上运行 `host/update-host.py`：
 
 1. 下载发行包，核对压缩包摘要和清单里的每个文件，把新版装在正在运行的版本旁边。
-2. 补上新版需要的镜像内容：镜像配方里有、老镜像缺的系统包（只补缺的，不升级也不删除），Chromium 的 AppArmor profile、辅助脚本、只认机主的 sshd 设置和 SSH 访问闸门。再以服务用户跑一遍 Chromium 沙箱自检。到这一步为止，正在运行的 Host 不受影响。
-3. 停止 Host，备份 `~/.config/CindyHost`，把服务指向新版并启动。
+2. 补上新版需要的镜像内容：镜像配方里有、老镜像缺的系统包（先模拟安装，连同 APT 为它们需要的依赖升级一起装，结果里列出升级了哪些；会删除任何包时不装），Chromium 的 AppArmor profile、辅助脚本、只认机主的 sshd 设置和 SSH 访问闸门。再以服务用户跑一遍 Chromium 沙箱自检。到这一步为止，正在运行的 Host 不受影响。
+3. 先记下这次更新，再停止 Host，备份 `~/.config/CindyHost`（它是链接时拒绝更新），把服务指向新版并启动。从这里起更新被中途打断，都能用 `--rollback` 恢复；备份没做完时只重启原版本，不动数据。
 4. 服务保持运行、运行时就绪并重新连上 Device Link 才算成功，否则自动换回上一版和备份的数据。
 
-Host 正在跑任务时不会被停下，除非传 `--force`。`--rollback` 回到上一次更新之前的版本和数据，更新之后产生的数据另存在 `/var/backups/cindy-cloud-host/`。机器上保留当前和上一版两个发行目录。
+Host 正在跑任务时不会被停下，除非传 `--force`。回滚前 Host 必须先停下来，停不下来时什么都不改，更新记录保留给 `--rollback`。清理旧版本或旧备份失败只在结果里提示，不会撤销已经成功的更新。`--rollback` 回到上一次更新之前的版本和数据，更新之后产生的数据另存在 `/var/backups/cindy-cloud-host/`。机器上保留当前和上一版两个发行目录。
 
 `host/build-update-command.py` 把更新脚本和它用到的文件打成一条自包含的 shell 命令，Base64 后不超过自动化助手的 64 KiB 上限，机器上只需下载发行包：
 

@@ -114,11 +114,11 @@ This recipe does not fetch cloud metadata. On a tested lightweight cloud instanc
 A delivered Host can move to a new release without reinstalling or losing data. When the owner asks for an update from their own Cindy, the delivery service runs `host/update-host.py` as root on that machine through the cloud provider's automation agent:
 
 1. Download the release, check the archive digest and every file in its inventory, and install the release next to the running one.
-2. Install what the release needs from the image: system packages the recipe lists but an older image lacks (only missing ones; nothing is upgraded or removed), the Chromium AppArmor profile, helper scripts, owner-only sshd settings and the SSH access gate. Then run the sandboxed Chromium check as the service user. Up to here the running Host is untouched.
-3. Stop the Host, back up `~/.config/CindyHost`, point the service at the new release and start it.
+2. Install what the release needs from the image: system packages the recipe lists but an older image lacks (planned first and installed with the dependency upgrades APT needs for them, which the result lists; never when the plan removes a package), the Chromium AppArmor profile, helper scripts, owner-only sshd settings and the SSH access gate. Then run the sandboxed Chromium check as the service user. Up to here the running Host is untouched.
+3. Record the update, then stop the Host, back up `~/.config/CindyHost` (refused if it is a link), point the service at the new release and start it. From here on an interrupted update can always be undone with `--rollback`; before the backup is complete that only restarts the previous release, leaving the data alone.
 4. Keep it only if the service stays up, its runtime is ready and it is back online on Device Link; otherwise restore the previous release and the backed-up data.
 
-A Host running a task is not stopped unless `--force` is given. `--rollback` returns to the release and data from before the last update; data written since then is kept under `/var/backups/cindy-cloud-host/`. The machine keeps the current and the previous release.
+A Host running a task is not stopped unless `--force` is given. Putting a release back requires the Host to stop first; if it will not, nothing changes and the update stays recorded for `--rollback`. A failed cleanup of old releases or backups is reported without undoing a healthy update. `--rollback` returns to the release and data from before the last update; data written since then is kept under `/var/backups/cindy-cloud-host/`. The machine keeps the current and the previous release.
 
 `host/build-update-command.py` packs the updater and the files it uses into one self-contained shell command, within the automation agent's 64 KiB limit after Base64, so the machine downloads only the release:
 
