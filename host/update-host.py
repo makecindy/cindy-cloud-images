@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Update Cindy Host on a delivered cloud computer in place, keeping its data and device identity.
+
+Runs as root on the machine. The delivery service sends it through the cloud automation agent when
+the owner asks for an update from their own Cindy. It follows the Host upgrade order in
+docs/cindy-readiness.md:
+
+1. Download the release archive and check its digest, then install the release next to the running
+   one, checking every file against the pinned inventory.
+2. Install what the release needs from the image (Chromium AppArmor profile, helper scripts,
+   owner-only sshd settings, SSH access gate), then run the sandboxed Chromium check as the service
+   user. Up to here the running Host is untouched.
+3. Stop the Host, back up its data, point the service at the new release and start it.
+4. Keep it only when the service stays up, its runtime is ready and it is back online on Device Link.
+   Otherwise put back the previous release and the backed-up data.
+
+The update refuses to stop a Host that is running a task unless --force is given. --rollback returns
+to the release and data saved by the last update. The last line on stdout is
+`CINDY_HOST_UPDATE_RESULT {json}`; the exit status follows EXIT below.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("prepare_host_image", HERE / "prepare-host-image.py")
+image = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(image)
+write_file = image.ssh_access_gate.write_file
+
+USER = "ubuntu"
+SERVICE = "cindy-cloud-host.service"
+UNIT = "etc/systemd/user/cindy-cloud-host.service"
+RELEASES = "opt/cindy-cloud-host"
+DATA = "home/ubuntu/.config/CindyHost"
+SSHD = "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
+STATE = "var/lib/cindy-cloud-host/update-state.json"
+BACKUPS = "var/backups/cindy-cloud-host"
+CACHE = "var/cache/cindy-cloud-host"
+LOCK = "run/lock/cindy-cloud-host-update.lock"
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+DIGEST = re.compile(r"[a-f0-9]{64}")
+SERVE = re.compile(r"^ExecStart=/opt/cindy-cloud-host/([a-f0-9]{64})/cindy-host serve$", re.M)
+# Logged by the Device Link client once the server accepts the device (same text since 0.1.146).
+ONLINE = b"device-link online"
+# Processes that stay in the Host service while it is idle.
+IDLE_PROCESSES = {"gnome-keyring-d"}
+HEALTH_TIMEOUT = 180
+STEADY_SECONDS = 15
+KEPT_BACKUPS = 2
+GIB = 1 << 30
+
+EXIT = {
+    "updated": 0, "already-current": 0, "rolled-back-on-request": 0,
+    "busy": 3,          # a task is running; nothing changed
+    "not-changed": 4,   # stopped before the switch; the running Host was not touched
+    "rolled-back": 5,   # the new release failed; the previous release and data are back
+    "failed": 6,        # the previous release did not come back either; needs a person
+    "in-progress": 7,   # another update holds the lock
+}
+
+
+class Stop(Exception):
+    """Ends the run with one of the EXIT results."""
+
+    def __init__(self, result, message, **extra):
+        super().__init__(message)
+        self.result, self.extra = result, extra
+
+
+def log(message):
+    print(time.strftime("%H:%M:%S ") + message, file=sys.stderr, flush=True)
+
+
+class Machine:
+    """Every effect on the machine goes through here, so tests can run against a scratch root."""
+
+    def __init__(self, root="/", run=None, uid=None, sleep=time.sleep, clock=time.monotonic):
+        self.root = Path(root)
+        self._run = run or _run_process
+        self._uid = uid
+        self.sleep, self.clock = sleep, clock
+
+    def path(self, relative):
+        return self.root / relative
+
+    @property
+    def uid(self):
+        if self._uid is None:
+            self._uid = pwd.getpwnam(USER).pw_uid
+        return self._uid
+
+    def run(self, argv, timeout=120):
+        return self._run([str(arg) for arg in argv], timeout)
+
+    def user(self, argv, timeout=120):
+        """Runs as the Host's service user on its systemd user manager."""
+        runtime = f"/run/user/{self.uid}"
+        return self.run(["runuser", "-u", USER, "--", "env", f"XDG_RUNTIME_DIR={runtime}",
+                         f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus", f"HOME=/home/{USER}",
+                         *argv], timeout)
+
+    def user_systemctl(self, *args, timeout=120):
+        return self.user(["systemctl", "--user", *args], timeout)
+
+
+def _run_process(argv, timeout):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", f"timed out after {timeout}s")
+
+
+def must(result, what):
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-300:]
+        raise RuntimeError(f"{what} failed ({result.returncode}): {detail}")
+    return result.stdout
+
+
+def stamp():
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+# ---- reading the machine ---------------------------------------------------------------------------
+
+def running_release(m):
+    """The inventory digest the Host service starts, and the unit file as it is now."""
+    unit = m.path(UNIT)
+    if unit.is_symlink() or not unit.is_file():
+        raise Stop("not-changed", "The Host service file is missing")
+    content = unit.read_bytes()
+    found = SERVE.findall(content.decode())
+    if len(found) != 1:
+        raise Stop("not-changed", "The Host service does not start a release from /opt/cindy-cloud-host")
+    return found[0], content
+
+
+def release_metadata(m, inventory):
+    try:
+        return json.loads(m.path(RELEASES).joinpath(inventory, "release.json").read_text())
+    except (OSError, ValueError) as error:
+        raise Stop("not-changed", f"Cannot read the release {inventory[:12]}: {error}")
+
+
+def describe(m, inventory):
+    return {"version": release_metadata(m, inventory).get("version"), "inventory": inventory}
+
+
+def busy_processes(m):
+    """Names of processes in the Host service besides its main process and the keyring daemon."""
+    shown = must(m.user_systemctl("show", "-p", "MainPID", "-p", "ControlGroup", SERVICE),
+                 "Reading the Host service")
+    fields = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    group = fields.get("ControlGroup", "").strip().lstrip("/")
+    if not group:
+        return []
+    main = fields.get("MainPID", "").strip()
+    names = set()
+    for procs in sorted(m.path("sys/fs/cgroup").joinpath(group).rglob("cgroup.procs")):
+        for pid in procs.read_text().split():
+            if pid == main:
+                continue
+            try:
+                name = m.path("proc").joinpath(pid, "comm").read_text().strip()
+            except OSError:
+                continue  # exited meanwhile
+            if name not in IDLE_PROCESSES:
+                names.add(name)
+    return sorted(names)
+
+
+def refuse_if_busy(m, force):
+    if force:
+        return
+    try:
+        busy = busy_processes(m)
+    except (RuntimeError, OSError) as error:
+        raise Stop("not-changed", str(error))
+    if busy:
+        raise Stop("busy", "The Host is running a task; try again when it is idle or force the update",
+                   busy=busy)
+
+
+def tree_size(path):
+    if not path.exists():
+        return 0
+    return sum(p.lstat().st_size for p in path.rglob("*") if p.is_file() and not p.is_symlink())
+
+
+def require_space(m, needed, what):
+    free = shutil.disk_usage(m.path(RELEASES) if m.path(RELEASES).exists() else m.root).free
+    if free < needed:
+        raise Stop("not-changed", f"Not enough disk space to {what}: needs {needed >> 20} MiB, "
+                                  f"{free >> 20} MiB free")
+
+
+# ---- preparing the new release (the running Host is untouched) ----------------------------------------
+
+def fetch(source, expected, cache):
+    if source.startswith("https://"):
+        archive = cache / "host.tar.gz"
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(source, timeout=60) as response, archive.open("xb") as out:
+                while chunk := response.read(1 << 20):
+                    digest.update(chunk)
+                    out.write(chunk)
+        except (OSError, urllib.error.URLError) as error:
+            raise Stop("not-changed", f"Downloading the release failed: {error}")
+        actual = digest.hexdigest()
+    elif "://" in source:
+        raise Stop("not-changed", "The release archive must be an HTTPS URL or a local file")
+    else:
+        archive = Path(source)
+        if not archive.is_file():
+            raise Stop("not-changed", "The release archive is missing")
+        actual = image.digest(archive)
+    if actual != expected:
+        raise Stop("not-changed", "Release archive SHA-256 mismatch")
+    return archive
+
+
+def extract(archive, into):
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(into, filter="data")
+    except (tarfile.TarError, OSError) as error:
+        raise Stop("not-changed", f"Unpacking the release failed: {error}")
+    found = [p for p in into.iterdir()
+             if p.is_dir() and not p.is_symlink() and (p / image.INVENTORY).is_file()]
+    if len(found) != 1:
+        raise Stop("not-changed", "The archive must hold exactly one Host release")
+    return found[0]
+
+
+def install_support(m, inventory):
+    sshd = m.path(SSHD)
+    before = sshd.read_text() if sshd.is_file() and not sshd.is_symlink() else None
+    image.install_support(m.root, inventory)
+    if m.run(["sshd", "-t"]).returncode != 0:
+        if before is None:
+            sshd.unlink(missing_ok=True)
+        else:
+            write_file(m.root, sshd, before, 0o644)
+        raise Stop("not-changed", "sshd rejected the Cindy SSH settings; they were put back")
+    must(m.run(["systemctl", "daemon-reload"]), "Reloading systemd")
+    # Applies to new SSH connections only; open sessions are kept.
+    m.run(["systemctl", "try-reload-or-restart", "ssh.service"])
+    must(m.run(["apparmor_parser", "-r", f"/etc/apparmor.d/cindy-host-chromium-{inventory}"]),
+         "Loading the Chromium AppArmor profile")
+
+
+def check_chromium(m, inventory):
+    result = m.user(["/usr/local/lib/cindy-cloud-host/check-chromium", inventory], timeout=120)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-300:]
+        raise Stop("not-changed", f"The new release's sandboxed Chromium check failed: {detail}")
+
+
+def prepare(m, source, archive_sha256, inventory, edition, arch):
+    cache = m.path(CACHE)
+    shutil.rmtree(cache, ignore_errors=True)
+    cache.mkdir(parents=True, mode=0o700)
+    try:
+        log("Downloading and checking the release")
+        archive = fetch(source, archive_sha256, cache)
+        require_space(m, 4 * archive.stat().st_size, "unpack the release")
+        staging = cache / "unpacked"
+        staging.mkdir()
+        release = extract(archive, staging)
+        require_space(m, tree_size(release) + tree_size(m.path(DATA)) + GIB,
+                      "install the release and back up the Host data")
+        log("Installing the release next to the running one")
+        try:
+            image.install_release(release, m.root, inventory, edition, arch)
+        except ValueError as error:
+            raise Stop("not-changed", f"The release failed verification: {error}")
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+    log("Installing the image support files and checking sandboxed Chromium")
+    install_support(m, inventory)
+    check_chromium(m, inventory)
+
+
+# ---- switching ----------------------------------------------------------------------------------
+
+def log_marks(m, edition):
+    logs = m.path(DATA) / edition / "logs"
+    return {p.name: p.stat().st_size for p in logs.glob("main-*.log")} if logs.is_dir() else {}
+
+
+def came_online(m, edition, marks):
+    logs = m.path(DATA) / edition / "logs"
+    for path in sorted(logs.glob("main-*.log")) if logs.is_dir() else ():
+        with path.open("rb") as stream:
+            stream.seek(marks.get(path.name, 0))
+            if ONLINE in stream.read():
+                return True
+    return False
+
+
+def main_pid(m):
+    return m.user_systemctl("show", "-p", "MainPID", "--value", SERVICE).stdout.strip()
+
+
+def healthy(m, inventory, edition, marks):
+    """The service stays up, its runtime is ready and it came back online on Device Link."""
+    deadline = m.clock() + HEALTH_TIMEOUT
+    while m.clock() < deadline:
+        m.sleep(5)
+        if m.user_systemctl("is-active", SERVICE).stdout.strip() != "active":
+            continue
+        if not came_online(m, edition, marks):
+            continue
+        status = m.user([f"/opt/cindy-cloud-host/{inventory}/cindy-host", "status", "--json"], timeout=30)
+        try:
+            state = json.loads(status.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            continue
+        runtime = state.get("runtime") if isinstance(state.get("runtime"), dict) else {}
+        if state.get("running") is not True or runtime.get("state", "ready") != "ready":
+            continue
+        pid = main_pid(m)
+        m.sleep(STEADY_SECONDS)
+        if m.user_systemctl("is-active", SERVICE).stdout.strip() == "active" and main_pid(m) == pid:
+            return True
+    return False
+
+
+def start_host(m):
+    must(m.user_systemctl("daemon-reload"), "Reloading the Host service")
+    must(m.user_systemctl("start", "--no-block", SERVICE), "Starting the Host")
+
+
+def stop_host(m):
+    must(m.user_systemctl("stop", SERVICE, timeout=180), "Stopping the Host")
+
+
+def copy_tree(m, source, dest):
+    # cp -a keeps the service user's ownership and modes.
+    must(m.run(["cp", "-a", "--", source, dest], timeout=1800), f"Copying {source}")
+
+
+def new_backup_dir(m, label):
+    base = m.path(BACKUPS)
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    return Path(tempfile.mkdtemp(prefix=f"{stamp()}-{label}-", dir=base))
+
+
+def save_state(m, **state):
+    write_file(m.root, m.path(STATE), json.dumps(state, indent=1) + "\n", 0o600)
+
+
+def load_state(m):
+    path = m.path(STATE)
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def put_back(m, inventory, unit_content, backup, edition, aside_label):
+    """Starts `inventory` again with the given unit, restoring the data saved in `backup` if any."""
+    m.user_systemctl("stop", SERVICE, timeout=180)
+    data = m.path(DATA)
+    if backup is not None and (backup / "CindyHost").is_dir():
+        aside = new_backup_dir(m, aside_label)
+        if data.exists():
+            shutil.move(str(data), str(aside / "CindyHost"))
+        copy_tree(m, backup / "CindyHost", data)
+    write_file(m.root, m.path(UNIT), unit_content.decode(), 0o644)
+    marks = log_marks(m, edition)
+    start_host(m)
+    return healthy(m, inventory, edition, marks)
+
+
+def prune(m, keep_releases, keep_backup):
+    for entry in m.path(RELEASES).iterdir():
+        if entry.name in keep_releases or not DIGEST.fullmatch(entry.name) or entry.is_symlink():
+            continue
+        profile = m.path("etc/apparmor.d") / f"cindy-host-chromium-{entry.name}"
+        if profile.is_file():
+            m.run(["apparmor_parser", "-R", f"/etc/apparmor.d/{profile.name}"])
+            profile.unlink()
+        shutil.rmtree(entry)
+    backups = sorted(p for p in m.path(BACKUPS).iterdir() if p.is_dir()) if m.path(BACKUPS).is_dir() else []
+    for old in backups[:-KEPT_BACKUPS]:
+        if str(old.relative_to(m.root)) != keep_backup:
+            shutil.rmtree(old)
+
+
+def update(m, source, archive_sha256, inventory, force, edition=None, arch=None):
+    if not DIGEST.fullmatch(archive_sha256) or not DIGEST.fullmatch(inventory):
+        raise Stop("not-changed", "Invalid SHA-256")
+    if load_state(m).get("phase") == "switching":
+        raise Stop("not-changed", "An earlier update did not finish; run with --rollback first")
+    current, unit_content = running_release(m)
+    meta = release_metadata(m, current)
+    edition, arch = edition or meta.get("region"), arch or meta.get("arch")
+    origin = {"version": meta.get("version"), "inventory": current}
+    if inventory == current:
+        return {"result": "already-current", "message": "The Host already runs this release",
+                "from": origin, "to": origin}
+    refuse_if_busy(m, force)
+    try:
+        prepare(m, source, archive_sha256, inventory, edition, arch)
+    except (RuntimeError, OSError, ValueError) as error:
+        raise Stop("not-changed", str(error))
+    target = describe(m, inventory)
+    refuse_if_busy(m, force)
+
+    log(f"Switching the Host from {origin['version']} to {target['version']}")
+    marks = log_marks(m, edition)
+    backup, failure = None, None
+    try:
+        stop_host(m)
+        backup = new_backup_dir(m, current[:12])
+        if m.path(DATA).exists():
+            copy_tree(m, m.path(DATA), backup / "CindyHost")
+        (backup / "cindy-cloud-host.service").write_bytes(unit_content)
+        relative = str(backup.relative_to(m.root))
+        save_state(m, phase="switching", previous=current, current=inventory, backup=relative)
+        write_file(m.root, m.path(UNIT), image.unit_text(inventory), 0o644)
+        start_host(m)
+        log("Waiting for the new Host to come back online")
+        if healthy(m, inventory, edition, marks):
+            save_state(m, phase="done", previous=current, current=inventory, backup=relative)
+            prune(m, {current, inventory}, relative)
+            return {"result": "updated", "message": "The Host runs the new release",
+                    "from": origin, "to": target}
+        failure = "the new release did not come back online"
+    except Exception as error:  # noqa: BLE001 - whatever failed, the previous release goes back
+        failure = str(error)
+
+    log(f"Putting the previous release back: {failure}")
+    # The data needs restoring only if the new release may have started; the backup is complete by then.
+    switched = m.path(UNIT).read_bytes() != unit_content
+    back = put_back(m, current, unit_content, backup if switched else None, edition, "failed")
+    save_state(m, phase="rolled-back", previous=None, current=current, backup=None)
+    if back:
+        raise Stop("rolled-back", f"Update failed ({failure}); the previous release and data are back",
+                   **{"from": origin, "to": target})
+    raise Stop("failed", f"Update failed ({failure}) and the previous release did not come back online",
+               **{"from": origin, "to": target})
+
+
+def rollback(m, force):
+    state = load_state(m)
+    previous, backup = state.get("previous"), state.get("backup")
+    if state.get("phase") not in ("done", "switching") or not previous or not backup:
+        raise Stop("not-changed", "There is no update to roll back")
+    backup = m.path(backup)
+    saved_unit = backup / "cindy-cloud-host.service"
+    if not m.path(RELEASES).joinpath(previous, "cindy-host").is_file() or not saved_unit.is_file():
+        raise Stop("not-changed", "The previous release or its backup is gone")
+    refuse_if_busy(m, force)
+    target = describe(m, previous)
+    log(f"Rolling back to {target['version']}; data since the update is kept aside")
+    edition = release_metadata(m, previous).get("region")
+    back = put_back(m, previous, saved_unit.read_bytes(), backup, edition, "replaced")
+    save_state(m, phase="rolled-back", previous=None, current=previous, backup=None)
+    if not back:
+        raise Stop("failed", "The previous release did not come back online", to=target)
+    return {"result": "rolled-back-on-request", "message": "The Host runs the previous release",
+            "to": target}
+
+
+def acquire_lock(m):
+    path = m.path(LOCK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise Stop("in-progress", "Another Host update is running")
+    return handle
+
+
+def main(argv=None, machine=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--archive", help="HTTPS URL or local path of the release .tar.gz")
+    parser.add_argument("--archive-sha256")
+    parser.add_argument("--inventory-sha256", help="SHA-256 of SHA256SUMS.json in the release")
+    parser.add_argument("--edition", choices=["cn", "global"], help="default: the running release's")
+    parser.add_argument("--arch", choices=["x64", "arm64"], help="default: the running release's")
+    parser.add_argument("--force", action="store_true", help="stop the Host even while it runs a task")
+    parser.add_argument("--rollback", action="store_true", help="return to the release before the last update")
+    args = parser.parse_args(argv)
+    if not args.rollback and not (args.archive and args.archive_sha256 and args.inventory_sha256):
+        parser.error("--archive, --archive-sha256 and --inventory-sha256 are required")
+    if machine is None:
+        if os.geteuid() != 0:
+            parser.error("Run as root on the cloud computer")
+        if sys.version_info < (3, 12):
+            parser.error("Needs Python 3.12 (Ubuntu 24.04)")
+        os.environ["PATH"] = SAFE_PATH
+        os.umask(0o022)
+    m = machine or Machine()
+    report = {"script": os.environ.get("CINDY_IMAGE_COMMIT") or None}
+    try:
+        lock = acquire_lock(m)
+        try:
+            if args.rollback:
+                report.update(rollback(m, args.force))
+            else:
+                report.update(update(m, args.archive, args.archive_sha256, args.inventory_sha256,
+                                     args.force, args.edition, args.arch))
+        finally:
+            lock.close()
+    except Stop as stop:
+        report.update(result=stop.result, message=str(stop), **stop.extra)
+    except Exception as error:  # noqa: BLE001 - reported, and the machine needs a person
+        report.update(result="failed", message=f"{type(error).__name__}: {error}")
+    print("CINDY_HOST_UPDATE_RESULT " + json.dumps(report, ensure_ascii=False), flush=True)
+    return EXIT[report["result"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

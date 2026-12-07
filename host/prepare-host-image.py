@@ -43,6 +43,24 @@ def digest(path):
 
 
 def install(release, root, expected, edition, arch):
+    unit = root / "etc/systemd/user/cindy-cloud-host.service"
+    if unit.resolve() != unit or not unit.is_relative_to(root):
+        raise ValueError("Unexpected link in image root")
+    install_release(release, root, expected, edition, arch)
+    install_support(root, expected)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    content = unit_text(expected)
+    if unit.exists() and unit.read_text() != content:
+        raise ValueError("A different Host release is already installed")
+    if not unit.exists():
+        with unit.open("x") as out:
+            out.write(content)
+
+
+def install_release(release, root, expected, edition, arch):
+    """Copies the pinned release to /opt/cindy-cloud-host/<inventory digest>, checking every file.
+
+    Also used by update-host.py on a running machine, where root is /."""
     manifest = release / INVENTORY
     if (
         not re.fullmatch(r"[a-f0-9]{64}", expected)
@@ -55,10 +73,8 @@ def install(release, root, expected, edition, arch):
     if not isinstance(inventory, dict) or not required <= inventory.keys() or INVENTORY in inventory:
         raise ValueError("Incomplete Host release")
     base = root / "opt/cindy-cloud-host"
-    unit = root / "etc/systemd/user/cindy-cloud-host.service"
-    for dest in (base, unit):
-        if dest.resolve() != dest or not dest.is_relative_to(root):
-            raise ValueError("Unexpected link in image root")
+    if base.resolve() != base or not base.is_relative_to(root):
+        raise ValueError("Unexpected link in image root")
     require_root_protected(root, base)
     base.mkdir(parents=True, exist_ok=True)
     target = base / expected
@@ -132,6 +148,12 @@ def install(release, root, expected, edition, arch):
                 os.rename(stage / INVENTORY, target_inventory)
         else:
             os.rename(stage, target)
+    return target
+
+
+def install_support(root, expected):
+    """Installs what the release needs from the image: its Chromium AppArmor profile, the helper
+    scripts, the owner-only sshd settings and the SSH access gate. Repeatable."""
     profile = root / "etc/apparmor.d" / f"cindy-host-chromium-{expected}"
     require_root_protected(root, profile)
     # The profile names one verified executable under /opt, never a wildcard
@@ -164,8 +186,11 @@ profile cindy-host-chromium-{expected} /opt/cindy-cloud-host/{expected}/{CHROMIU
     )
     # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
     ssh_access_gate.install(root)
-    unit.parent.mkdir(parents=True, exist_ok=True)
-    content = f"""[Unit]
+
+
+def unit_text(expected):
+    """The Host user service for one installed release."""
+    return f"""[Unit]
 Description=Cindy Cloud Host
 ConditionUser=ubuntu
 After=dbus.service
@@ -182,11 +207,6 @@ UMask=0077
 [Install]
 WantedBy=default.target
 """
-    if unit.exists() and unit.read_text() != content:
-        raise ValueError("A different Host release is already installed")
-    if not unit.exists():
-        with unit.open("x") as out:
-            out.write(content)
 
 
 if __name__ == "__main__":

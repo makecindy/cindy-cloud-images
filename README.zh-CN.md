@@ -105,6 +105,27 @@ sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE
 用户开通时的命名。将来若能确认某云的元数据确实保存用户起的名字，再评估作为缺少开通配置时的
 补充来源；Host 自身不请求元数据。
 
+## 更新已交付的 Host
+
+已交付的 Host 不用重装、不清数据，也能换成新版本。机主在自己的 Cindy 里点更新后，交付服务通过云厂商的自动化助手，以 root 在那台机器上运行 `host/update-host.py`：
+
+1. 下载发行包，核对压缩包摘要和清单里的每个文件，把新版装在正在运行的版本旁边。
+2. 补上新版需要的镜像文件（Chromium 的 AppArmor profile、辅助脚本、只认机主的 sshd 设置、SSH 访问闸门），再以服务用户跑一遍 Chromium 沙箱自检。到这一步为止，正在运行的 Host 不受影响。
+3. 停止 Host，备份 `~/.config/CindyHost`，把服务指向新版并启动。
+4. 服务保持运行、运行时就绪并重新连上 Device Link 才算成功，否则自动换回上一版和备份的数据。
+
+Host 正在跑任务时不会被停下，除非传 `--force`。`--rollback` 回到上一次更新之前的版本和数据，更新之后产生的数据另存在 `/var/backups/cindy-cloud-host/`。机器上保留当前和上一版两个发行目录。
+
+`host/build-update-command.py` 把更新脚本和它用到的文件打成一条自包含的 shell 命令，Base64 后不超过自动化助手的 64 KiB 上限，机器上只需下载发行包：
+
+```sh
+python3 host/build-update-command.py --output update.sh -- \
+  --archive "$HOST_ARCHIVE_URL" --archive-sha256 "$ARCHIVE_SHA256" \
+  --inventory-sha256 "$INVENTORY_SHA256"
+```
+
+输出的最后一行是 `CINDY_HOST_UPDATE_RESULT {json}`，退出码的含义见 `host/update-host.py` 里的 `EXIT`。
+
 ## 封存与验证
 
 两种镜像都要在另一台机器上对**已关机的镜像**做封存。这一步单独使用一块新的构建盘。
@@ -119,7 +140,7 @@ sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 
 ```text
 desktop/   桌面镜像：安装脚本、首次开机的激活与更新、XFCE 外观
-host/      Host 镜像：发行包安装脚本和每台机器独立的密钥环设置
+host/      Host 镜像：发行包安装脚本、已交付机器的原地更新和每台机器独立的密钥环设置
 common/    两种镜像共用：离线封存和 SSH 访问闸门
 docs/      交付验收清单和制镜机维护
 ```
