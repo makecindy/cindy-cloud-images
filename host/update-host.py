@@ -17,7 +17,8 @@ docs/cindy-readiness.md:
 4. Keep it only when the service stays up, its runtime is ready and it is back online on Device Link.
    Otherwise put back the previous release and the backed-up data.
 
-The update refuses to stop a Host that is running a task unless --force is given. --rollback returns
+The update refuses to stop a Host that is running a task unless --force is given, and never replaces a
+newer running release with an older one unless --allow-downgrade is given. --rollback returns
 to the release and data saved by the last update. The last line on stdout is
 `CINDY_HOST_UPDATE_RESULT {json}`; the exit status follows EXIT below.
 """
@@ -59,6 +60,8 @@ LOCK = "run/lock/cindy-cloud-host-update.lock"
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 DIGEST = re.compile(r"[a-f0-9]{64}")
+# The x.y.z a release version starts with; a suffix such as -beta.2 is ignored when comparing.
+RELEASE_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 SERVE = re.compile(r"^ExecStart=/opt/cindy-cloud-host/([a-f0-9]{64})/cindy-host serve$", re.M)
 # Logged by the Device Link client once the server accepts the device (same text since 0.1.146).
 ONLINE = b"device-link online"
@@ -201,6 +204,25 @@ def refuse_if_busy(m, force):
                    busy=busy)
 
 
+def version_key(text):
+    """(major, minor, patch) of a release version, or None when it does not start with x.y.z."""
+    found = RELEASE_VERSION.match(str(text or ""))
+    return tuple(int(part) for part in found.groups()) if found else None
+
+
+def newer_running(running, offered):
+    """Whether the running release is newer than the one offered. Unknown versions never block an update."""
+    run, new = version_key(running), version_key(offered)
+    return run is not None and new is not None and run > new
+
+
+def newer_running_result(origin, offered):
+    return {"result": "already-current",
+            "message": f"The Host runs {origin['version']}, newer than {offered}; nothing changed "
+                       "(--allow-downgrade installs it anyway)",
+            "from": origin, "to": origin}
+
+
 def tree_size(path):
     if not path.exists():
         return 0
@@ -321,7 +343,7 @@ def check_chromium(m, inventory):
         raise Stop("not-changed", f"The new release's sandboxed Chromium check failed: {detail}")
 
 
-def prepare(m, source, archive_sha256, inventory, edition, arch):
+def prepare(m, source, archive_sha256, inventory, edition, arch, origin=None, allow_downgrade=False):
     cache = m.path(CACHE)
     shutil.rmtree(cache, ignore_errors=True)
     cache.mkdir(parents=True, mode=0o700)
@@ -332,6 +354,14 @@ def prepare(m, source, archive_sha256, inventory, edition, arch):
         staging = cache / "unpacked"
         staging.mkdir()
         release = extract(archive, staging)
+        # The release itself says which version it is, whatever the caller named.
+        try:
+            offered = json.loads((release / "release.json").read_text()).get("version")
+        except (OSError, ValueError, AttributeError):
+            offered = None
+        if origin and not allow_downgrade and newer_running(origin.get("version"), offered):
+            result = newer_running_result(origin, offered)
+            raise Stop(result["result"], result["message"], **{"from": origin, "to": origin})
         require_space(m, tree_size(release) + tree_size(m.path(DATA)) + GIB,
                       "install the release and back up the Host data")
         log("Installing the release next to the running one")
@@ -456,7 +486,8 @@ def prune(m, keep_releases, keep_backup):
             shutil.rmtree(old)
 
 
-def update(m, source, archive_sha256, inventory, force, edition=None, arch=None):
+def update(m, source, archive_sha256, inventory, force, edition=None, arch=None, version=None,
+           allow_downgrade=False):
     if not DIGEST.fullmatch(archive_sha256) or not DIGEST.fullmatch(inventory):
         raise Stop("not-changed", "Invalid SHA-256")
     if load_state(m).get("phase") == "switching":
@@ -468,13 +499,16 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
     if inventory == current:
         return {"result": "already-current", "message": "The Host already runs this release",
                 "from": origin, "to": origin}
+    # A caller that names the offered version lets a newer Host skip the download altogether.
+    if version and not allow_downgrade and newer_running(origin["version"], version):
+        return newer_running_result(origin, version)
     data = m.path(DATA)
     if data.is_symlink() or (data.exists() and not data.is_dir()):
         # cp -a would back up the link, not the data it points to.
         raise Stop("not-changed", "~/.config/CindyHost is not a plain directory; it cannot be backed up")
     refuse_if_busy(m, force)
     try:
-        packages = prepare(m, source, archive_sha256, inventory, edition, arch)
+        packages = prepare(m, source, archive_sha256, inventory, edition, arch, origin, allow_downgrade)
     except (RuntimeError, OSError, ValueError) as error:
         raise Stop("not-changed", str(error))
     target = describe(m, inventory)
@@ -573,6 +607,9 @@ def main(argv=None, machine=None):
     parser.add_argument("--inventory-sha256", help="SHA-256 of SHA256SUMS.json in the release")
     parser.add_argument("--edition", choices=["cn", "global"], help="default: the running release's")
     parser.add_argument("--arch", choices=["x64", "arm64"], help="default: the running release's")
+    parser.add_argument("--version", help="version of the offered release; a newer running Host skips the download")
+    parser.add_argument("--allow-downgrade", action="store_true",
+                        help="install the release even when the running one is newer")
     parser.add_argument("--force", action="store_true", help="stop the Host even while it runs a task")
     parser.add_argument("--rollback", action="store_true", help="return to the release before the last update")
     args = parser.parse_args(argv)
@@ -594,7 +631,7 @@ def main(argv=None, machine=None):
                 report.update(rollback(m, args.force))
             else:
                 report.update(update(m, args.archive, args.archive_sha256, args.inventory_sha256,
-                                     args.force, args.edition, args.arch))
+                                     args.force, args.edition, args.arch, args.version, args.allow_downgrade))
         finally:
             lock.close()
     except Stop as stop:

@@ -114,14 +114,14 @@ sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE
 3. 先记下这次更新，再停止 Host，备份 `~/.config/CindyHost`（它是链接时拒绝更新），把服务指向新版并启动。从这里起更新被中途打断，都能用 `--rollback` 恢复；备份没做完时只重启原版本，不动数据。
 4. 服务保持运行、运行时就绪并重新连上 Device Link 才算成功，否则自动换回上一版和备份的数据。
 
-Host 正在跑任务时不会被停下，除非传 `--force`。回滚前 Host 必须先停下来，停不下来时什么都不改，更新记录保留给 `--rollback`。清理旧版本或旧备份失败只在结果里提示，不会撤销已经成功的更新。`--rollback` 回到上一次更新之前的版本和数据，更新之后产生的数据另存在 `/var/backups/cindy-cloud-host/`。机器上保留当前和上一版两个发行目录。
+Host 正在跑任务时不会被停下，除非传 `--force`。Host 上已经是比待装版本更新的版本时什么都不改，结果为 `already-current`：调用方可以用 `--version` 告知待装版本号，在下载前就判断；解包后还会按发行包里记录的版本号再核对一次。确实要装旧版时传 `--allow-downgrade`。回滚前 Host 必须先停下来，停不下来时什么都不改，更新记录保留给 `--rollback`。清理旧版本或旧备份失败只在结果里提示，不会撤销已经成功的更新。`--rollback` 回到上一次更新之前的版本和数据，更新之后产生的数据另存在 `/var/backups/cindy-cloud-host/`。机器上保留当前和上一版两个发行目录。
 
 `host/build-update-command.py` 把更新脚本和它用到的文件打成一条自包含的 shell 命令，Base64 后不超过自动化助手的 64 KiB 上限，机器上只需下载发行包：
 
 ```sh
 python3 host/build-update-command.py --output update.sh -- \
   --archive "$HOST_ARCHIVE_URL" --archive-sha256 "$ARCHIVE_SHA256" \
-  --inventory-sha256 "$INVENTORY_SHA256"
+  --inventory-sha256 "$INVENTORY_SHA256" --version "$HOST_VERSION"
 ```
 
 输出的最后一行是 `CINDY_HOST_UPDATE_RESULT {json}`，退出码的含义见 `host/update-host.py` 里的 `EXIT`。

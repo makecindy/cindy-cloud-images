@@ -415,6 +415,45 @@ class UpdateHostTest(unittest.TestCase):
         self.assertEqual(self.unit(), OLD_UNIT)
         self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
 
+    def running_version(self, version):
+        release = self.root / updater.RELEASES / OLD / "release.json"
+        release.write_text(json.dumps(dict(version=version, region="cn", arch="x64")))
+
+    def test_newer_running_release_is_not_replaced_by_an_older_one(self):
+        self.running_version("0.1.170")
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "already-current"))
+        self.assertEqual((report["from"]["version"], report["to"]["version"]), ("0.1.170", "0.1.170"))
+        self.assertIn("newer than 0.1.160", report["message"])
+        self.assertFalse((self.root / updater.RELEASES / self.inventory).exists())
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+
+    def test_named_version_lets_a_newer_host_skip_the_download(self):
+        self.running_version("0.1.170")
+        missing = str(self.work / "never-downloaded.tar.gz")
+        status, report = self.invoke(["--archive", missing, "--archive-sha256", self.archive_sha,
+                                      "--inventory-sha256", self.inventory, "--version", "0.1.160"])
+        self.assertEqual((status, report["result"]), (0, "already-current"))
+        self.assertEqual(self.system.calls, [])
+        self.assertFalse((self.root / updater.CACHE).exists())
+
+    def test_allow_downgrade_installs_an_older_release(self):
+        self.running_version("0.1.170")
+        status, report = self.run_update("--version", "0.1.160", "--allow-downgrade")
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertEqual((report["from"]["version"], report["to"]["version"]), ("0.1.170", "0.1.160"))
+
+    def test_versions_compare_by_number_and_unknown_ones_never_block(self):
+        self.assertTrue(updater.newer_running("0.1.165-beta.2", "0.1.160"))
+        self.assertTrue(updater.newer_running("0.2.0", "0.1.999"))
+        self.assertFalse(updater.newer_running("0.1.9", "0.1.10"))
+        self.assertFalse(updater.newer_running("0.1.160", "0.1.160-beta.1"))
+        self.assertFalse(updater.newer_running("dev", "0.1.160"))
+        self.assertFalse(updater.newer_running("0.1.170", None))
+        self.running_version("dev")
+        self.assertEqual(self.run_update()[1]["result"], "updated")
+
     def test_running_release_is_already_current(self):
         status, report = self.run_update(inventory=OLD)
         self.assertEqual((status, report["result"]), (0, "already-current"))
