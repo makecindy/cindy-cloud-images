@@ -51,6 +51,7 @@ SERVICE = "cindy-cloud-host.service"
 UNIT = "etc/systemd/user/cindy-cloud-host.service"
 REGION = "etc/cindy-cloud/region"
 RUNNER = "usr/local/lib/cindy-cloud-host/run"
+RUNNER_BACKUP = "cindy-cloud-host-run"
 RELEASES = "opt/cindy-cloud-host"
 DATA = "home/ubuntu/.config/CindyHost"
 SSHD = "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
@@ -173,6 +174,31 @@ def running_release(m):
     if len(found) != 1:
         raise Stop("not-changed", "The dual-region Host runner has no release for the region")
     return found[0], content
+
+
+def switch_runner(m, edition, inventory):
+    """Point the selected region in the dual-region runner at the newly installed release."""
+    path = m.path(RUNNER)
+    if path.is_symlink() or not path.is_file():
+        raise Stop("not-changed", "The dual-region Host runner is missing")
+    content = path.read_text()
+    pattern = re.compile(
+        rf"(^\s+{re.escape(edition)}\) release=/opt/cindy-cloud-host/)[a-f0-9]{{64}}( ;;$)",
+        re.M,
+    )
+    updated, count = pattern.subn(rf"\g<1>{inventory}\g<2>", content)
+    if count != 1:
+        raise Stop("not-changed", "The dual-region Host runner has no selected release")
+    write_file(m.root, path, updated, 0o755)
+    return updated
+
+
+def restore_runner(m, backup):
+    """Restore the runner mapping saved before an update, if this was a dual-region Host."""
+    saved = backup / RUNNER_BACKUP
+    if not saved.is_file():
+        return
+    write_file(m.root, m.path(RUNNER), saved.read_text(), 0o755)
 
 
 def release_metadata(m, inventory):
@@ -458,7 +484,7 @@ def load_state(m):
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def put_back(m, inventory, unit_content, backup, edition, aside_label):
+def put_back(m, inventory, unit_content, backup, edition, aside_label, runner_backup=None):
     """Starts `inventory` again with the given unit, restoring the data saved in `backup` if any.
     Changes nothing unless the Host has stopped; the recorded update then stays for --rollback."""
     if m.user_systemctl("stop", SERVICE, timeout=180).returncode != 0:
@@ -470,6 +496,8 @@ def put_back(m, inventory, unit_content, backup, edition, aside_label):
         if data.exists():
             shutil.move(str(data), str(aside / "CindyHost"))
         copy_tree(m, backup / "CindyHost", data)
+    if runner_backup is not None:
+        restore_runner(m, runner_backup)
     write_file(m.root, m.path(UNIT), unit_content.decode(), 0o644)
     marks = log_marks(m, edition)
     start_host(m)
@@ -516,9 +544,16 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
     refuse_if_busy(m, force)
 
     log(f"Switching the Host from {origin['version']} to {target['version']}")
+    dual_region = b"ExecStart=/usr/local/lib/cindy-cloud-host/run serve" in unit_content
+    runner_path = m.path(RUNNER)
+    if dual_region and (runner_path.is_symlink() or not runner_path.is_file()):
+        raise Stop("not-changed", "The dual-region Host runner is missing")
+    runner_before = runner_path.read_bytes() if dual_region else None
     try:
         backup = new_backup_dir(m, current[:12])
         (backup / "cindy-cloud-host.service").write_bytes(unit_content)
+        if runner_before is not None:
+            (backup / RUNNER_BACKUP).write_bytes(runner_before)
         relative = str(backup.relative_to(m.root))
         # Recorded before the Host stops: if this run is killed from here on, --rollback restarts the
         # previous release, restoring the data only once the backup is complete.
@@ -527,6 +562,7 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
     except OSError as error:
         raise Stop("not-changed", f"Could not prepare the backup: {error}")
     failure = None
+    runner_changed = False
     try:
         stop_host(m)
         # Taken once the old Host has stopped, so only the new release's lines can show it online.
@@ -534,7 +570,9 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
         if data.exists():
             copy_tree(m, data, backup / "CindyHost")
         save_state(m, **switching, backupComplete=True)
-        dual_region = b"ExecStart=/usr/local/lib/cindy-cloud-host/run serve" in unit_content
+        if dual_region:
+            switch_runner(m, edition, inventory)
+            runner_changed = True
         write_file(m.root, m.path(UNIT), image.unit_text(inventory, dual_region), 0o644)
         start_host(m)
         log("Waiting for the new Host to come back online")
@@ -557,8 +595,11 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None)
 
     log(f"Putting the previous release back: {failure}")
     # The data needs restoring only if the new release may have started; the backup is complete by then.
-    switched = m.path(UNIT).read_bytes() != unit_content
-    back = put_back(m, current, unit_content, backup if switched else None, edition, "failed")
+    switched = m.path(UNIT).read_bytes() != unit_content or runner_changed
+    back = put_back(
+        m, current, unit_content, backup if switched else None, edition, "failed",
+        backup if dual_region else None,
+    )
     save_state(m, phase="rolled-back", previous=None, current=current, backup=None)
     if back:
         raise Stop("rolled-back", f"Update failed ({failure}); the previous release and data are back",
@@ -582,7 +623,8 @@ def rollback(m, force):
     edition = release_metadata(m, previous).get("region")
     # An update interrupted while backing up never switched the service or touched the data.
     restore = backup if state.get("backupComplete", True) else None
-    back = put_back(m, previous, saved_unit.read_bytes(), restore, edition, "replaced")
+    runner_backup = backup if (backup / RUNNER_BACKUP).is_file() else None
+    back = put_back(m, previous, saved_unit.read_bytes(), restore, edition, "replaced", runner_backup)
     save_state(m, phase="rolled-back", previous=None, current=previous, backup=None)
     if not back:
         raise Stop("failed", "The previous release did not come back online", to=target)

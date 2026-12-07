@@ -112,7 +112,19 @@ class FakeSystem:
                 return ok()
             if action == ["start", "--no-block", service]:
                 unit = (self.root / "etc/systemd/user" / service).read_text()
-                self.running = updater.SERVE.findall(unit)[0]
+                found = updater.SERVE.findall(unit)
+                if found:
+                    self.running = found[0]
+                else:
+                    region = "cn"
+                    region_file = self.root / updater.REGION
+                    if region_file.is_file() and not region_file.is_symlink():
+                        region = region_file.read_text().strip()
+                    line = next(
+                        line for line in (self.root / updater.RUNNER).read_text().splitlines()
+                        if line.strip().startswith(region + ") release=/opt/cindy-cloud-host/")
+                    )
+                    self.running = line.split("/opt/cindy-cloud-host/", 1)[1].split(" ", 1)[0]
                 self.pid += 1
                 self.write_cgroup()
                 self.on_start.get(self.running, lambda: None)()
@@ -230,6 +242,41 @@ class UpdateHostTest(unittest.TestCase):
 
     def data(self):
         return (self.root / updater.DATA / "cn/state.db").read_text()
+
+    def dual_region_runner(self):
+        return (
+            "#!/bin/bash\n"
+            "case $region in\n"
+            f"  cn) release=/opt/cindy-cloud-host/{OLD} ;;\n"
+            f"  global) release=/opt/cindy-cloud-host/{'c' * 64} ;;\n"
+            "esac\n"
+        )
+
+    def prepare_dual_region_unit(self):
+        runner = self.root / updater.RUNNER
+        runner.parent.mkdir(parents=True, exist_ok=True)
+        runner.write_text(self.dual_region_runner())
+        runner.chmod(0o755)
+        (self.root / updater.UNIT).write_text(updater.image.unit_text(OLD, True))
+        return runner
+
+    def test_dual_region_update_switches_selected_runner_digest(self):
+        runner = self.prepare_dual_region_unit()
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertIn(f"cn) release=/opt/cindy-cloud-host/{self.inventory} ;;", runner.read_text())
+        self.assertIn(f"global) release=/opt/cindy-cloud-host/{'c' * 64} ;;", runner.read_text())
+        self.assertIn("ExecStart=/" + updater.RUNNER + " serve", self.unit())
+        state = json.loads((self.root / updater.STATE).read_text())
+        self.assertTrue((self.root / state["backup"] / updater.RUNNER_BACKUP).is_file())
+
+    def test_dual_region_failed_update_restores_selected_runner_digest(self):
+        runner = self.prepare_dual_region_unit()
+        self.system.healthy = {OLD}
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (5, "rolled-back"))
+        self.assertIn(f"cn) release=/opt/cindy-cloud-host/{OLD} ;;", runner.read_text())
+        self.assertIn(f"global) release=/opt/cindy-cloud-host/{'c' * 64} ;;", runner.read_text())
 
     def test_update_switches_release_and_keeps_the_previous_one(self):
         status, report = self.run_update()
