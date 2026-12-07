@@ -22,7 +22,10 @@ for COMMON in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.
         sys.path.insert(0, str(COMMON))
         break
 import ssh_access_gate  # noqa: E402
-import unselected_release  # noqa: E402
+try:
+    import unselected_release  # noqa: E402
+except ModuleNotFoundError:  # update-host.py bundles only the updater support files
+    unselected_release = None
 
 REGIONS = ("cn", "global")
 REGION_READER = "usr/local/lib/cindy-cloud/region"
@@ -53,6 +56,7 @@ def digest(path):
 
 
 def install_release(release, root, expected, edition, arch):
+    """Copy a pinned release into /opt/cindy-cloud-host/<digest> and return its target."""
     manifest = release / INVENTORY
     if (
         not re.fullmatch(r"[a-f0-9]{64}", expected)
@@ -141,10 +145,13 @@ def install_release(release, root, expected, edition, arch):
         else:
             os.rename(stage, target)
 
+    return target
+
+
+def install_support(root, expected):
+    """Install support files and the exact Chromium AppArmor profile for one release."""
     profile = root / "etc/apparmor.d" / f"cindy-host-chromium-{expected}"
     require_root_protected(root, profile)
-    # The profile names one verified executable under /opt, never a wildcard
-    # in the Host user's home. AppArmor loads this on the image's own boot.
     ssh_access_gate.write_file(root, profile, f"""abi <abi/4.0>,
 include <tunables/global>
 
@@ -152,6 +159,32 @@ profile cindy-host-chromium-{expected} /opt/cindy-cloud-host/{expected}/{CHROMIU
   userns,
 }}
 """, 0o644)
+    script = root / "usr/local/lib/cindy-cloud-host/keyring"
+    if script.resolve() != script:
+        raise ValueError("Unexpected link in offline host image")
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_bytes(Path(__file__).with_name("host-keyring.sh").read_bytes())
+    script.chmod(0o755)
+    name_writer = script.parent / "set-device-name"
+    if name_writer.resolve() != name_writer:
+        raise ValueError("Unexpected link in offline host image")
+    name_writer.write_bytes(Path(__file__).with_name("set-device-name.py").read_bytes())
+    name_writer.chmod(0o755)
+    ssh_access_gate.write_file(
+        root, script.parent / "check-chromium",
+        Path(__file__).with_name("check-host-chromium.sh").read_text(), 0o755
+    )
+    ssh_access_gate.write_file(
+        root,
+        root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf",
+        "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\n"
+        "AuthorizedKeysCommand none\nPermitRootLogin no\n"
+        "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+        "ExposeAuthInfo yes\n",
+        0o644,
+    )
+    # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
+    ssh_access_gate.install(root)
 
 
 def runner(digests):
@@ -190,6 +223,8 @@ def write_once(root, path, content, mode, conflict):
 
 def install(releases, root, arch):
     """releases maps each region to its unpacked release directory and pinned inventory digest."""
+    if unselected_release is None:
+        raise ValueError("unselected_release.py is required for offline image preparation")
     if set(releases) != set(REGIONS):
         raise ValueError("Supply the cn and global Host releases")
     digests = {region: releases[region][1] for region in REGIONS}
@@ -198,27 +233,8 @@ def install(releases, root, arch):
     for region in REGIONS:
         release, expected = releases[region]
         install_release(release, root, expected, region, arch)
-    script = root / "usr/local/lib/cindy-cloud-host/keyring"
-    if script.resolve() != script:
-        raise ValueError("Unexpected link in offline host image")
-    script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_bytes(Path(__file__).with_name("host-keyring.sh").read_bytes())
-    script.chmod(0o755)
-    name_writer = script.parent / "set-device-name"
-    if name_writer.resolve() != name_writer:
-        raise ValueError("Unexpected link in offline host image")
-    name_writer.write_bytes(Path(__file__).with_name("set-device-name.py").read_bytes())
-    name_writer.chmod(0o755)
-    ssh_access_gate.write_file(root, script.parent / "check-chromium",
-        Path(__file__).with_name("check-host-chromium.sh").read_text(), 0o755)
-    ssh_access_gate.write_file(
-        root,
-        root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf",
-        "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\nAuthorizedKeysCommand none\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nExposeAuthInfo yes\n",
-        0o644,
-    )
-    # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
-    ssh_access_gate.install(root)
+    for expected in digests.values():
+        install_support(root, expected)
     ssh_access_gate.write_file(root, root / REGION_READER, (COMMON / "region.sh").read_text(), 0o755)
     write_once(
         root, root / RUNNER, runner(digests), 0o755, "Different Host releases are already installed"
@@ -246,6 +262,34 @@ UMask=0077
 WantedBy=default.target
 """
     write_once(root, unit, content, 0o644, "A different Host unit is already installed")
+
+
+
+def unit_text(expected, use_region_runner=False):
+    """Return a Host user unit for a direct release or the dual-region runner."""
+    if use_region_runner:
+        start = f"ExecStartPre=/{RUNNER} login\nExecStart=/{RUNNER} serve"
+    else:
+        start = (
+            f"ExecStartPre=/opt/cindy-cloud-host/{expected}/cindy-host login --cloud-guest\n"
+            f"ExecStart=/opt/cindy-cloud-host/{expected}/cindy-host serve"
+        )
+    return f"""[Unit]
+Description=Cindy Cloud Host
+ConditionUser=ubuntu
+After=dbus.service
+[Service]
+WorkingDirectory=%h
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+EnvironmentFile=-/etc/cindy-cloud-host/device-name.env
+ExecStartPre=/usr/local/lib/cindy-cloud-host/keyring
+{start}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+[Install]
+WantedBy=default.target
+"""
 
 
 if __name__ == "__main__":

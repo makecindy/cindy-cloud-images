@@ -52,6 +52,8 @@ Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会
 3. 分别在国内版和国际版的一次性克隆机上运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium <对应区域摘要>`。它检查 `ldd` 没有缺库和全局限制仍开启，再用对应发行包内的 Node 和 Playwright，以用户命名空间沙箱启动 Chromium，在时限内打开测试页、读取文字、截图并关闭浏览器。两个区域都通过后才可发布。
 4. 切换服务到新发行目录。如果服务单独配置 Chromium 路径，同时切换到对应的已校验版本。确认新服务和沙箱正常后，卸载旧 profile 并清理旧目录。失败时保持或切回旧版本。
 
+已交付的机器由 `host/update-host.py` 按这个顺序执行，失败时自动换回旧版本和备份的数据，见[更新已交付的 Host](../README.zh-CN.md#更新已交付的-host)。
+
 ## 首次开机验收
 
 - **Host**。从购买者自己的设备列表打开新 Host，让它执行一条命令、创建并回读文件。重启后确认同一个设备身份回到在线状态，已有登录仍可用。`journalctl --user -u cindy-cloud-host` 中登录命令带的 `--region=` 应与交付区域一致。登录成功后几分钟内，`/opt/cindy-cloud-host` 下只剩交付区域的发行包，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个。
