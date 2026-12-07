@@ -74,6 +74,7 @@ class FakeSystem:
         self.failing_stops = 0  # stops after the first that fail
         self.stops = 0
         self.interrupt_copy = False
+        self.ssh_reload_status = 0
         self.write_cgroup()
 
     def write_cgroup(self):
@@ -146,6 +147,8 @@ class FakeSystem:
                 raise KeyboardInterrupt  # the automation agent killed the run mid-backup
             shutil.copytree(argv[3], argv[4], symlinks=True)
             return ok()
+        if argv == ["systemctl", "try-reload-or-restart", "ssh.service"]:
+            return subprocess.CompletedProcess(argv, self.ssh_reload_status, "", "Failed to reload ssh.service")
         if argv[0] in ("sshd", "apparmor_parser") or argv[0] == "systemctl":
             return ok()
         raise AssertionError(f"unexpected command {argv}")
@@ -387,6 +390,18 @@ class UpdateHostTest(unittest.TestCase):
         self.assertEqual((status, report["result"]), (0, "updated"))
         self.assertIn("read-only file system", report["cleanup"])
         self.assertEqual(self.system.running, self.inventory)
+
+    def test_failed_sshd_reload_puts_the_ssh_settings_back(self):
+        sshd = self.root / updater.SSHD
+        sshd.parent.mkdir(parents=True)
+        sshd.write_text("AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\n")
+        self.system.ssh_reload_status = 1
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (4, "not-changed"))
+        self.assertIn("Reloading sshd failed", report["message"])
+        self.assertEqual(sshd.read_text(), "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\n")
+        self.assertEqual(self.unit(), OLD_UNIT)
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
 
     def test_running_release_is_already_current(self):
         status, report = self.run_update(inventory=OLD)

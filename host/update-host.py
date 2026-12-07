@@ -293,15 +293,23 @@ def install_support(m, inventory):
     sshd = m.path(SSHD)
     before = sshd.read_text() if sshd.is_file() and not sshd.is_symlink() else None
     image.install_support(m.root, inventory)
-    if m.run(["sshd", "-t"]).returncode != 0:
+
+    def put_back_sshd():
         if before is None:
             sshd.unlink(missing_ok=True)
         else:
             write_file(m.root, sshd, before, 0o644)
+
+    if m.run(["sshd", "-t"]).returncode != 0:
+        put_back_sshd()
         raise Stop("not-changed", "sshd rejected the Cindy SSH settings; they were put back")
     must(m.run(["systemctl", "daemon-reload"]), "Reloading systemd")
-    # Applies to new SSH connections only; open sessions are kept.
-    m.run(["systemctl", "try-reload-or-restart", "ssh.service"])
+    # Applies to new SSH connections only; open sessions are kept. A running sshd that cannot reload
+    # would keep the old settings, so the file goes back to match it.
+    if m.run(["systemctl", "try-reload-or-restart", "ssh.service"]).returncode != 0:
+        put_back_sshd()
+        m.run(["systemctl", "try-reload-or-restart", "ssh.service"])
+        raise Stop("not-changed", "Reloading sshd failed; the Cindy SSH settings were put back")
     must(m.run(["apparmor_parser", "-r", f"/etc/apparmor.d/cindy-host-chromium-{inventory}"]),
          "Loading the Chromium AppArmor profile")
 
