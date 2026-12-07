@@ -121,8 +121,10 @@ Host 正在跑任务时不会被停下，除非传 `--force`。Host 上已经是
 ```sh
 python3 host/build-update-command.py --output update.sh -- \
   --archive "$HOST_ARCHIVE_URL" --archive-sha256 "$ARCHIVE_SHA256" \
-  --inventory-sha256 "$INVENTORY_SHA256" --version "$HOST_VERSION"
+  --inventory-sha256 "$INVENTORY_SHA256" --version "$HOST_VERSION" --archive-size "$ARCHIVE_SIZE"
 ```
+
+传了 `--archive-size` 时，磁盘放不下安装包和解包后的文件就在下载前停下；下载一超过声明的大小就中止，异常或过大的响应不会写满磁盘。
 
 输出的最后一行是 `CINDY_HOST_UPDATE_RESULT {json}`，退出码的含义见 `host/update-host.py` 里的 `EXIT`。
 
