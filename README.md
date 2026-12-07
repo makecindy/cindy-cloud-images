@@ -114,7 +114,7 @@ This recipe does not fetch cloud metadata. On a tested lightweight cloud instanc
 A delivered Host can move to a new release without reinstalling or losing data. When the owner asks for an update from their own Cindy, the delivery service runs `host/update-host.py` as root on that machine through the cloud provider's automation agent:
 
 1. Download the release, check the archive digest and every file in its inventory, and install the release next to the running one.
-2. Install what the release needs from the image (Chromium AppArmor profile, helper scripts, owner-only sshd settings, SSH access gate) and run the sandboxed Chromium check as the service user. Up to here the running Host is untouched.
+2. Install what the release needs from the image: system packages the recipe lists but an older image lacks (only missing ones; nothing is upgraded or removed), the Chromium AppArmor profile, helper scripts, owner-only sshd settings and the SSH access gate. Then run the sandboxed Chromium check as the service user. Up to here the running Host is untouched.
 3. Stop the Host, back up `~/.config/CindyHost`, point the service at the new release and start it.
 4. Keep it only if the service stays up, its runtime is ready and it is back online on Device Link; otherwise restore the previous release and the backed-up data.
 

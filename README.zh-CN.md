@@ -110,7 +110,7 @@ sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE
 已交付的 Host 不用重装、不清数据，也能换成新版本。机主在自己的 Cindy 里点更新后，交付服务通过云厂商的自动化助手，以 root 在那台机器上运行 `host/update-host.py`：
 
 1. 下载发行包，核对压缩包摘要和清单里的每个文件，把新版装在正在运行的版本旁边。
-2. 补上新版需要的镜像文件（Chromium 的 AppArmor profile、辅助脚本、只认机主的 sshd 设置、SSH 访问闸门），再以服务用户跑一遍 Chromium 沙箱自检。到这一步为止，正在运行的 Host 不受影响。
+2. 补上新版需要的镜像内容：镜像配方里有、老镜像缺的系统包（只补缺的，不升级也不删除），Chromium 的 AppArmor profile、辅助脚本、只认机主的 sshd 设置和 SSH 访问闸门。再以服务用户跑一遍 Chromium 沙箱自检。到这一步为止，正在运行的 Host 不受影响。
 3. 停止 Host，备份 `~/.config/CindyHost`，把服务指向新版并启动。
 4. 服务保持运行、运行时就绪并重新连上 Device Link 才算成功，否则自动换回上一版和备份的数据。
 
