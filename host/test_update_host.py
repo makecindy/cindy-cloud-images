@@ -454,6 +454,44 @@ class UpdateHostTest(unittest.TestCase):
         self.running_version("dev")
         self.assertEqual(self.run_update()[1]["result"], "updated")
 
+    def test_announced_size_bounds_the_download(self):
+        body = self.archive.read_bytes()
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
+        def served(extra=b""):
+            return lambda *_args, **_kwargs: Response(body + extra)
+
+        url = "https://releases.example.invalid/cindy-host.tar.gz"
+        with patch.object(updater.urllib.request, "urlopen", served(b"x" * (2 << 20))):
+            status, report = self.run_update_from(url, "--archive-size", str(len(body)))
+        self.assertEqual(report["result"], "not-changed")
+        self.assertIn("larger than", report["message"])
+        self.assertFalse((self.root / updater.CACHE).exists())
+        self.assertEqual(self.unit(), OLD_UNIT)
+        with patch.object(updater.urllib.request, "urlopen", served()):
+            status, report = self.run_update_from(url, "--archive-size", str(len(body)))
+        self.assertEqual((status, report["result"]), (0, "updated"))
+
+    def test_announced_size_is_checked_before_downloading(self):
+        with patch.object(updater.urllib.request, "urlopen", side_effect=AssertionError("downloaded")):
+            status, report = self.run_update_from("https://releases.example.invalid/a.tar.gz",
+                                                  "--archive-size", str(1 << 50))
+        self.assertEqual(report["result"], "not-changed")
+        self.assertIn("Not enough disk space", report["message"])
+        status, report = self.run_update("--archive-size", str(self.archive.stat().st_size + 1))
+        self.assertEqual(report["result"], "not-changed")
+        self.assertIn("not the", report["message"])
+
+    def run_update_from(self, source, *extra):
+        return self.invoke(["--archive", source, "--archive-sha256", self.archive_sha,
+                            "--inventory-sha256", self.inventory, *extra])
+
     def test_running_release_is_already_current(self):
         status, report = self.run_update(inventory=OLD)
         self.assertEqual((status, report["result"]), (0, "already-current"))

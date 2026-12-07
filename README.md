@@ -125,8 +125,10 @@ A Host running a task is not stopped unless `--force` is given. A Host already r
 ```sh
 python3 host/build-update-command.py --output update.sh -- \
   --archive "$HOST_ARCHIVE_URL" --archive-sha256 "$ARCHIVE_SHA256" \
-  --inventory-sha256 "$INVENTORY_SHA256" --version "$HOST_VERSION"
+  --inventory-sha256 "$INVENTORY_SHA256" --version "$HOST_VERSION" --archive-size "$ARCHIVE_SIZE"
 ```
+
+With `--archive-size`, a machine without room for the archive and its unpacked copy is told before anything is downloaded, and the download stops as soon as it passes the announced size, so a wrong or oversized response cannot fill the disk.
 
 The last line of output is `CINDY_HOST_UPDATE_RESULT {json}`; exit codes are listed in `EXIT` in `host/update-host.py`.
 
