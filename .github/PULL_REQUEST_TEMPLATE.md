@@ -18,7 +18,7 @@ type: feat · fix · docs · test · chore · refactor     scope: desktop · hos
 ## Verification
 
 - [ ] `make test` passes
-- [ ] Image-affecting change: built on a disposable machine and cold-booted per the [readiness checklist](../docs/cindy-readiness.md)
+- [ ] Image-affecting change: built on a disposable machine and cold-booted per the [readiness checklist](https://github.com/makecindy/cindy-cloud-images/blob/main/docs/cindy-readiness.md)
   - [ ] `cn`
   - [ ] `global`
 
@@ -30,6 +30,6 @@ type: feat · fix · docs · test · chore · refactor     scope: desktop · hos
 
 ## Checklist
 
-- [ ] Every commit is signed off (`git commit -s`); a missed sign-off is fixed with a remediation commit (see [CONTRIBUTING](../CONTRIBUTING.md#sign-your-commits-dco))
+- [ ] Every commit is signed off (`git commit -s`); a missed sign-off is fixed with a remediation commit (see [CONTRIBUTING](https://github.com/makecindy/cindy-cloud-images/blob/main/CONTRIBUTING.md#sign-your-commits-dco))
 - [ ] No credentials, tenant configuration, private image IDs, guest data, binaries or disk images
 - [ ] README / docs updated if behaviour or build steps changed (English and Chinese)
