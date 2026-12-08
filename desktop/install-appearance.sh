@@ -2,11 +2,15 @@
 # Seed the desktop appearance without replacing existing settings.
 set -euo pipefail
 appearance_dir="$(dirname -- "${BASH_SOURCE[0]}")/appearance"
-cindy_launcher=${1:?Pass the installed Cindy .desktop file}
+# A system package passes its .desktop file. For the per-user releases, activation installs the
+# provisioned region's entry as the panel launcher instead.
+cindy_launcher=${1:-}
 shared=/usr/local/share/cindy-cloud-desktop
 install -d -m 755 /usr/share/backgrounds/cindy-cloud "$shared"
 install -m 644 "$appearance_dir/cindy-whisper.jpg" /usr/share/backgrounds/cindy-cloud/
-install -m 644 "$cindy_launcher" "$shared/cindy.desktop"
+if [[ -n $cindy_launcher ]]; then
+  install -m 644 "$cindy_launcher" "$shared/cindy.desktop"
+fi
 install -m 644 "$appearance_dir/"*.xml "$shared/"
 
 runuser -u ubuntu -- bash -s -- "$shared" <<'SEED'
