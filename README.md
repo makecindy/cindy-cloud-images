@@ -149,15 +149,17 @@ A delivered Host can move to a new release without reinstalling or losing data. 
 3. Record the update, then stop the Host, back up `~/.config/CindyHost` (refused if it is a link), point the service at the new release and start it. From here on an interrupted update can always be undone with `--rollback`; before the backup is complete that only restarts the previous release, leaving the data alone.
 4. Keep it only if the service stays up, its runtime is ready and it is back online on Device Link; otherwise restore the previous release and the backed-up data.
 
-A Host running a task is not stopped unless `--force` is given. Putting a release back requires the Host to stop first; if it will not, nothing changes and the update stays recorded for `--rollback`. A failed cleanup of old releases or backups is reported without undoing a healthy update. `--rollback` returns to the release and data from before the last update; data written since then is kept under `/var/backups/cindy-cloud-host/`. The machine keeps the current and the previous release.
+A Host running a task is not stopped unless `--force` is given. A Host already running a newer release than the one offered is left as it is and reports `already-current`: the caller can name the offered version with `--version` so the check happens before the download, and the version recorded in the release is checked again after unpacking. `--allow-downgrade` installs the older release anyway. Putting a release back requires the Host to stop first; if it will not, nothing changes and the update stays recorded for `--rollback`. A failed cleanup of old releases or backups is reported without undoing a healthy update. `--rollback` returns to the release and data from before the last update; data written since then is kept under `/var/backups/cindy-cloud-host/`. The machine keeps the current and the previous release.
 
 `host/build-update-command.py` packs the updater and the files it uses into one self-contained shell command, within the automation agent's 64 KiB limit after Base64, so the machine downloads only the release:
 
 ```sh
 python3 host/build-update-command.py --output update.sh -- \
   --archive "$HOST_ARCHIVE_URL" --archive-sha256 "$ARCHIVE_SHA256" \
-  --inventory-sha256 "$INVENTORY_SHA256"
+  --inventory-sha256 "$INVENTORY_SHA256" --version "$HOST_VERSION" --archive-size "$ARCHIVE_SIZE"
 ```
+
+With `--archive-size`, a machine without room for the archive and its unpacked copy is told before anything is downloaded, and the download stops as soon as it passes the announced size, so a wrong or oversized response cannot fill the disk.
 
 The last line of output is `CINDY_HOST_UPDATE_RESULT {json}`; exit codes are listed in `EXIT` in `host/update-host.py`.
 
