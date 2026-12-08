@@ -179,6 +179,7 @@ Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which C
 desktop/   Desktop image: installer, first-boot activation and update, XFCE appearance
 host/      Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
 common/    Shared by both images: offline sealing, the SSH access gate, the region reader and the unused region's removal
+scripts/   Local contributor helpers (DCO hook installer and commit checker)
 docs/      Readiness checklist and builder maintenance
 ```
 

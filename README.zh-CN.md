@@ -175,6 +175,7 @@ sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 desktop/   桌面镜像：安装脚本、首次开机的激活与更新、XFCE 外观
 host/      Host 镜像：发行包安装脚本、已交付机器的原地更新和每台机器独立的密钥环设置
 common/    两种镜像共用：离线封存、SSH 访问闸门、区域读取脚本和没选中区域的清理
+scripts/   本地开发辅助工具（DCO 签名 Hook 安装与提交自查）
 docs/      交付验收清单和制镜机维护
 ```
 

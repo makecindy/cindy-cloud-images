@@ -35,10 +35,22 @@ Changes to `main` go through pull requests: `main` is protected against deletion
 
 ## Sign your commits (DCO)
 
-Every commit must carry a [Developer Certificate of Origin](https://developercertificate.org/) sign-off. Commit with `git commit -s`, which appends:
+Every commit must carry a [Developer Certificate of Origin](https://developercertificate.org/) sign-off (full text in [`DCO`](DCO)). Commit with `git commit -s`, which appends:
 
 ```text
 Signed-off-by: Your Name <your@email>
+```
+
+To avoid forgetting `-s` (for both local commits and coding agents), install the repository's local sign-off hook once:
+
+```sh
+make install-dco-hook
+```
+
+This copies [`.githooks/prepare-commit-msg`](.githooks/prepare-commit-msg) into your Git hooks directory (shared across worktrees without overwriting unrelated hooks) so every non-merge commit appends `Signed-off-by` automatically. GitHub web edits on this repository also sign off automatically (`web_commit_signoff_required`). Before pushing, you can self-check your branch locally with:
+
+```sh
+make check-dco
 ```
 
 The name **and** email must match the commit's author (or committer). The line is your own statement that you have the right to submit the change; do not sign for someone else. The **DCO check** on each pull request verifies every commit; merge commits and bot commits are exempt.

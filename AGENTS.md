@@ -30,7 +30,11 @@
 ## Git 与交付
 
 - 默认 PR-first：`main` 的改动一律走 PR，按 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md) 填写。仓库规则本身不授权 commit、push 或合并；合并要用户明确同意。
-- 每个提交都带与 author 或 committer 一致的 DCO 签名（`git commit -s`）。漏签时**追加补签提交**（remediation commit，格式见 [贡献指南](CONTRIBUTING.zh-CN.md#提交签名dco)），不要为补签改写历史。
+- 每个提交都必须带与 author 或 committer 一致的 DCO 签名（全文见根目录 [`DCO`](DCO)）：
+  - **推荐一次安装本地自动签名 Hook**：运行 `make install-dco-hook`（把 [`.githooks/prepare-commit-msg`](.githooks/prepare-commit-msg) 装入当前仓库 hooks 目录，多 worktree 共享，此后每次 `git commit` 含 Agent 提交都会自动追加 `Signed-off-by`，跳过 merge commit）；未安装时务必使用 `git commit -s`。
+  - 推送前运行 `make check-dco` 自查 `origin/main..HEAD` 所有提交的签名与邮箱格式；PR 上的权威门禁是 DCO GitHub App。
+  - 漏签时**追加补签提交**（remediation commit，格式见 [贡献指南](CONTRIBUTING.zh-CN.md#提交签名dco)），不要为补签改写历史。
+- GitHub 仓库已开启网页提交自动 DCO 签名（`web_commit_signoff_required`）。
 - 不强推 `main`。改写已推送分支的历史（含 `--force-with-lease`）需要用户针对该分支的明确同意。
 - DCO 配置在 [`.github/dco.yml`](.github/dco.yml)，只有默认分支上的那份生效。
 - GitHub 上的 `main-pr-first` 规则集保护 `main`：不能删除、不能强推，必须经 PR 合并，需至少 1 名 [CODEOWNERS](.github/CODEOWNERS) 批准（推送新提交后旧批准自动作废），评审讨论须全部解决，`DCO` 与 `check`（`make test`）两项检查必须通过。合并后自动删除分支。调整这些设置先问用户，并同步更新本节和贡献指南。
