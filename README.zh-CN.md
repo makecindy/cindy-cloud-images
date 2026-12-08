@@ -189,6 +189,7 @@ docs/      交付验收清单和制镜机维护
 - [Cindy 交付验收清单](docs/cindy-readiness.md)：每种镜像准备了哪些能力、权限由谁授予，以及首次开机的验收项。
 - [制镜机维护](docs/builder-maintenance.md)：共用的制镜机、制镜身份、续费检查和各地区发布。
 - [桌面外观](desktop/appearance/README.md)（英文）：壁纸、主题和底栏的默认配置。
+- [参与贡献](CONTRIBUTING.zh-CN.md)：哪些内容属于这里、改动怎样验证，以及提交怎样签名（DCO）。
 
 ## 发布须知
 
