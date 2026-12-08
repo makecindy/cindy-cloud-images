@@ -27,11 +27,11 @@
    make test
    ```
 
-   需要 Bash、Make 和 Python 3.9+。测试只用临时目录，不需要云账号凭据。GitHub Actions 会跑同一套检查。
+   需要 Bash、Make、Python 3.9+ 和 Node.js 20+。测试只用临时目录，不需要云账号凭据。GitHub Actions 会跑同一套检查。
 3. 如果改动会影响制作出来的镜像的行为，例如安装脚本、首次开机或激活脚本、封存、SSH 闸门，还要在一次性机器上制作镜像，按镜像支持的每个版本（`cn` 和 `global`）各冷启动一次，步骤见 [Cindy 交付验收清单](docs/cindy-readiness.md)。在 PR 里写明实际做了哪些验证、哪些没做。
 4. 按 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md) 填写，请人评审前自己先看一遍完整 diff。
 
-`main` 的改动一律走 PR：`main` 受保护，不能删除、不能强推，评审讨论须全部解决，`DCO` 和 `check`（`make test`）两项检查通过后才能合并。
+`main` 的改动一律走 PR：`main` 受保护，不能删除、不能强推，需经 [CODEOWNERS](.github/CODEOWNERS) 批准（推送新提交后旧批准自动作废），评审讨论须全部解决，且 `DCO` 和 `check`（`make test`）两项检查通过后才能合并。
 
 ## 提交签名（DCO）
 
