@@ -143,6 +143,29 @@ def _verify_host_baseline(root, checked):
     ):
         raise ValueError("ufw.service must be enabled before sealing")
 
+    for name, forward_chain in (("after.rules", "ufw-user-forward"), ("after6.rules", "ufw6-user-forward")):
+        after_rules = checked(f"etc/ufw/{name}")
+        text = after_rules.read_text() if after_rules.is_file() else ""
+        lines = [line.strip() for line in text.splitlines()]
+        if (
+            f"-A DOCKER-USER -j {forward_chain}" not in lines
+            or "-A DOCKER-USER -j DROP" not in lines
+            or lines.index(f"-A DOCKER-USER -j {forward_chain}") > lines.index("-A DOCKER-USER -j DROP")
+        ):
+            raise ValueError(f"ufw DOCKER-USER deny policy missing in etc/ufw/{name} before sealing")
+
+    docker_want = root / "etc/systemd/system/multi-user.target.wants/docker.service"
+    docker_daemon = checked("etc/docker/daemon.json")
+    if docker_want.is_symlink() or docker_daemon.exists():
+        if not docker_daemon.is_file():
+            raise ValueError("etc/docker/daemon.json must bind Docker to 127.0.0.1 before sealing")
+        try:
+            daemon_cfg = json.loads(docker_daemon.read_text())
+        except json.JSONDecodeError as exc:
+            raise ValueError("etc/docker/daemon.json is not valid JSON") from exc
+        if not isinstance(daemon_cfg, dict) or daemon_cfg.get("ip") != "127.0.0.1":
+            raise ValueError("etc/docker/daemon.json must set \"ip\": \"127.0.0.1\" before sealing")
+
 
 def seal(root):
     root = root.resolve(strict=True)
@@ -247,7 +270,9 @@ def seal(root):
         checked("var/lib/cindy-cloud-desktop/update.done"),
         # Each clone removes its unused region's release after its own first sign-in.
         checked("var/lib/cindy-cloud/unselected-removed"),
-        # Each clone generates its own Docker Engine ID on first startup.
+        # Each clone generates its own Docker Engine ID on first startup (modern Moby stores
+        # it in /var/lib/docker/engine-id; legacy versions used /etc/docker/key.json).
+        checked("var/lib/docker/engine-id"),
         checked("etc/docker/key.json"),
     ]
     removals.extend(

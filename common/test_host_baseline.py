@@ -55,6 +55,8 @@ class HostBaselineTest(unittest.TestCase):
             (ufw_dir / "ufw.conf").write_text("ENABLED=yes\n")
             (ufw_dir / "user.rules").write_text("active rules\n")
             (ufw_dir / "user6.rules").write_text("active rules6\n")
+            (ufw_dir / "after.rules").write_text("# stock after.rules\n*filter\n:ufw-after-input - [0:0]\nCOMMIT\n")
+            (ufw_dir / "after6.rules").write_text("# stock after6.rules\n*filter\n:ufw6-after-input - [0:0]\nCOMMIT\n")
             backup1 = ufw_dir / "user.rules.20261202_010000"
             backup2 = ufw_dir / "before.rules.20261202_010000"
             backup1.write_text("backup\n")
@@ -63,24 +65,36 @@ class HostBaselineTest(unittest.TestCase):
             self._write_fake_tools(bin_dir, log_file, uid="0", has_ubuntu=True)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", UFW_ETC_DIR=str(ufw_dir))
             subprocess.run(["sh", str(SCRIPT)], env=env, check=True)
+            # Re-running is idempotent and does not duplicate the DOCKER-USER block.
+            subprocess.run(["sh", str(SCRIPT)], env=env, check=True)
 
-            self.assertEqual(
-                log_file.read_text().splitlines(),
-                [
-                    "usermod -p * ubuntu",
-                    "ufw --force reset",
-                    "ufw default deny incoming",
-                    "ufw default allow outgoing",
-                    "ufw allow 22/tcp",
-                    "ufw --force enable",
-                    "systemctl enable ufw.service",
-                ],
-            )
+            expected_run = [
+                "usermod -p * ubuntu",
+                "ufw --force reset",
+                "ufw default deny incoming",
+                "ufw default allow outgoing",
+                "ufw allow 22/tcp",
+                "ufw --force enable",
+                "systemctl enable ufw.service",
+            ]
+            self.assertEqual(log_file.read_text().splitlines(), expected_run * 2)
             self.assertFalse(backup1.exists())
             self.assertFalse(backup2.exists())
             self.assertTrue((ufw_dir / "user.rules").exists())
             self.assertTrue((ufw_dir / "user6.rules").exists())
             self.assertTrue((ufw_dir / "ufw.conf").exists())
+
+            for filename, forward_chain in (("after.rules", "ufw-user-forward"), ("after6.rules", "ufw6-user-forward")):
+                after_path = ufw_dir / filename
+                content = after_path.read_text()
+                self.assertEqual(content.count("# BEGIN CINDY DOCKER UFW RULES"), 1)
+                self.assertIn(f"# stock {filename}", content)
+                self.assertIn(":DOCKER-USER - [0:0]", content)
+                self.assertIn("-F DOCKER-USER", content)
+                self.assertIn(f"-A DOCKER-USER -j {forward_chain}", content)
+                self.assertIn("-A DOCKER-USER -j DROP", content)
+                self.assertNotIn(f":{forward_chain}", content)
+                self.assertEqual(after_path.stat().st_mode & 0o777, 0o640)
 
     def test_desktop_and_host_recipes_install_ufw_and_call_baseline(self):
         desktop = (REPO / "desktop/install-desktop.sh").read_text()

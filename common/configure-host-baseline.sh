@@ -18,7 +18,47 @@ id ubuntu >/dev/null 2>&1 || {
 # `passwd -l` ("!"), so password auth is impossible while OpenSSH pubkey login and NOPASSWD sudo work.
 usermod -p '*' ubuntu
 
+ufw_etc_dir="${UFW_ETC_DIR:-/etc/ufw}"
+
+install_docker_ufw_rules() {
+    rules_file="$1"
+    forward_chain="$2"
+    tmp_file="${rules_file}.cindy.tmp.$$"
+    if [ -f "$rules_file" ]; then
+        awk '
+            /^# BEGIN CINDY DOCKER UFW RULES$/ { skip = 1; next }
+            /^# END CINDY DOCKER UFW RULES$/ { skip = 0; next }
+            !skip { print }
+        ' "$rules_file" > "$tmp_file"
+    else
+        : > "$tmp_file"
+    fi
+    cat >> "$tmp_file" <<EOF
+# BEGIN CINDY DOCKER UFW RULES
+*filter
+:DOCKER-USER - [0:0]
+-F DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i lo -j RETURN
+-A DOCKER-USER -i docker0 -j RETURN
+-A DOCKER-USER -i br-+ -j RETURN
+-A DOCKER-USER -j ${forward_chain}
+-A DOCKER-USER -j DROP
+COMMIT
+# END CINDY DOCKER UFW RULES
+EOF
+    chmod 640 "$tmp_file"
+    mv -f "$tmp_file" "$rules_file"
+}
+
 ufw --force reset
+# Install persistent DOCKER-USER rules after `ufw --force reset` (which restores default after*.rules)
+# and before `ufw --force enable` so container port publishing cannot bypass UFW from outside or VPC peers.
+# Users who explicitly want to expose a container port can run `ufw route allow ...`.
+if [ -d "$ufw_etc_dir" ]; then
+    install_docker_ufw_rules "$ufw_etc_dir/after.rules" "ufw-user-forward"
+    install_docker_ufw_rules "$ufw_etc_dir/after6.rules" "ufw6-user-forward"
+fi
 ufw default deny incoming
 ufw default allow outgoing
 ufw allow 22/tcp
@@ -26,7 +66,6 @@ ufw --force enable
 systemctl enable ufw.service
 
 # Remove timestamped backup rules created by `ufw --force reset` so the sealed image stays clean.
-ufw_etc_dir="${UFW_ETC_DIR:-/etc/ufw}"
 if [ -d "$ufw_etc_dir" ]; then
     find "$ufw_etc_dir" -maxdepth 1 -type f -name '*.rules.[0-9]*_[0-9]*' -delete
 fi

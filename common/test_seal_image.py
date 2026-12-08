@@ -87,6 +87,24 @@ def ufw_rules(prefix, *extra_rules, ssh=True):
     ])
 
 
+def ufw_after_rules(forward_chain):
+    return "\n".join([
+        "# BEGIN CINDY DOCKER UFW RULES",
+        "*filter",
+        ":DOCKER-USER - [0:0]",
+        "-F DOCKER-USER",
+        "-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+        "-A DOCKER-USER -i lo -j RETURN",
+        "-A DOCKER-USER -i docker0 -j RETURN",
+        "-A DOCKER-USER -i br-+ -j RETURN",
+        f"-A DOCKER-USER -j {forward_chain}",
+        "-A DOCKER-USER -j DROP",
+        "COMMIT",
+        "# END CINDY DOCKER UFW RULES",
+        "",
+    ])
+
+
 def write_valid_baseline(root):
     def write(name, data="fixture"):
         path = root / name
@@ -99,6 +117,9 @@ def write_valid_baseline(root):
     write("etc/default/ufw", 'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n')
     write("etc/ufw/user.rules", ufw_rules("ufw"))
     write("etc/ufw/user6.rules", ufw_rules("ufw6"))
+    write("etc/ufw/after.rules", ufw_after_rules("ufw-user-forward"))
+    write("etc/ufw/after6.rules", ufw_after_rules("ufw6-user-forward"))
+    write("etc/docker/daemon.json", '{"ip": "127.0.0.1"}\n')
     wants = root / "etc/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
     link = wants / "ufw.service"
@@ -183,6 +204,7 @@ class SealImageTest(unittest.TestCase):
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
             ufw_backup = write("etc/ufw/user.rules.20261202_010000")
+            docker_engine_id = write("var/lib/docker/engine-id", "builder-engine-id\n")
             docker_key = write("etc/docker/key.json", '{"kty":"EC"}')
             selected = write("var/lib/cindy-cloud-desktop/region.selected", "cn\n")
             removed = write("var/lib/cindy-cloud/unselected-removed", "cn\n")
@@ -194,6 +216,7 @@ class SealImageTest(unittest.TestCase):
                 or cloud.exists()
                 or first_boot_update.exists()
                 or selected.exists()
+                or docker_engine_id.exists()
                 or docker_key.exists()
             )
             self.assertFalse(removed.exists(), "Each clone removes its unused release after its own sign-in")
@@ -313,6 +336,10 @@ class SealImageTest(unittest.TestCase):
             ),
             ("ufw missing IPv4 SSH", "etc/ufw/user.rules", ufw_rules("ufw", ssh=False), "TCP 22"),
             ("ufw missing IPv6 SSH", "etc/ufw/user6.rules", ufw_rules("ufw6", ssh=False), "TCP 22"),
+            ("ufw missing IPv4 DOCKER-USER", "etc/ufw/after.rules", "# empty\n", "DOCKER-USER"),
+            ("ufw missing IPv6 DOCKER-USER", "etc/ufw/after6.rules", "# empty\n", "DOCKER-USER"),
+            ("docker non-loopback bind", "etc/docker/daemon.json", '{"ip": "0.0.0.0"}\n', "127.0.0.1"),
+            ("docker invalid json", "etc/docker/daemon.json", "{not-json\n", "not valid JSON"),
         ]
         for label, rel, content, pattern in cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
