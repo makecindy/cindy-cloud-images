@@ -35,10 +35,22 @@
 
 ## 提交签名（DCO）
 
-每个提交都要带 [Developer Certificate of Origin](https://developercertificate.org/) 签名。提交时用 `git commit -s`，会在末尾加上：
+每个提交都要带 [Developer Certificate of Origin](https://developercertificate.org/) 签名（全文见根目录 [`DCO`](DCO)）。提交时用 `git commit -s`，会在末尾加上：
 
 ```text
 Signed-off-by: 你的名字 <你的邮箱>
+```
+
+为避免日常提交或 AI Agent 忘记加 `-s`，推荐在本地装一次自动补签 Hook：
+
+```sh
+make install-dco-hook
+```
+
+该命令会把 [`.githooks/prepare-commit-msg`](.githooks/prepare-commit-msg) 复制进仓库 hooks 目录（多 worktree 共享、不覆盖其他已有 hook），此后每次非 merge 的 `git commit` 都会自动补上 `Signed-off-by`。本仓库也已开启 GitHub 网页提交自动签名（`web_commit_signoff_required`）。推送前可运行本地自查：
+
+```sh
+make check-dco
 ```
 
 签名里的名字**和**邮箱都必须与该提交的 author（或 committer）一致。这一行是你本人的声明，表示你有权提交这份改动，不能替别人签。每个 PR 上的 **DCO 检查**会核对每个提交，merge commit 和 bot 提交豁免。
