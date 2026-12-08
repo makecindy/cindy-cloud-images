@@ -30,6 +30,16 @@ LOG_FORMAT = FIELD_SEP.join(("%H", "%P", "%an", "%ae", "%cn", "%ce", "%B")) + RE
 # single space after colon, and captured name/email compared without stripping.
 SIGN_OFF_RE = re.compile(r"^Signed-off-by: (.*) <(.*)>\s*$", re.IGNORECASE)
 
+# Matches DCO App remediation lines enabled in .github/dco.yml (`individual` & `thirdParty`).
+INDIVIDUAL_REMEDIATION_RE = re.compile(
+    r"^I, (.*) <(.*)>, hereby add my Signed-off-by to this commit: ([0-9a-f]{40})\s*$",
+    re.IGNORECASE,
+)
+THIRD_PARTY_REMEDIATION_RE = re.compile(
+    r"^On behalf of (.*) <(.*)>, I, (.*) <(.*)>, hereby add my Signed-off-by to this commit: ([0-9a-f]{40})\s*$",
+    re.IGNORECASE,
+)
+
 ATEXT = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]"
 DOMAIN_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 EMAIL_LOCAL_RE = re.compile(rf"^{ATEXT}+(?:\.{ATEXT}+)*$")
@@ -155,11 +165,35 @@ def resolve_default_base(cwd: Path) -> str:
     )
 
 
+def _extract_remediations(
+    *,
+    author_name: str,
+    author_email: str,
+    body: str,
+) -> list[tuple[str, str, str]]:
+    """Return `(target_sha, expected_author_name_lower, expected_author_email_lower)` claims
+    from a valid signed remediation commit whose remediator matches its author."""
+    claims: list[tuple[str, str, str]] = []
+    rem_ident = (author_name.lower(), author_email.lower())
+    for line in body.replace("\r\n", "\n").splitlines():
+        m_tp = THIRD_PARTY_REMEDIATION_RE.match(line)
+        if m_tp:
+            orig_name, orig_email, rem_name, rem_email, target_sha = m_tp.groups()
+            if (rem_name.lower(), rem_email.lower()) == rem_ident and looks_like_email(rem_email):
+                claims.append((target_sha.lower(), orig_name.lower(), orig_email.lower()))
+            continue
+        m_ind = INDIVIDUAL_REMEDIATION_RE.match(line)
+        if m_ind:
+            rem_name, rem_email, target_sha = m_ind.groups()
+            if (rem_name.lower(), rem_email.lower()) == rem_ident and looks_like_email(rem_email):
+                claims.append((target_sha.lower(), rem_name.lower(), rem_email.lower()))
+    return claims
+
+
 def check_range(cwd: Path, *, base: str | None = None, head: str = "HEAD") -> dict[str, object]:
     base_ref = base or resolve_default_base(cwd)
     raw = _run_git(["log", f"--format={LOG_FORMAT}", f"{base_ref}..{head}"], cwd)
-    checked = 0
-    failures: list[dict[str, str]] = []
+    commits: list[dict[str, str]] = []
 
     for rec in raw.split(RECORD_SEP):
         rec = rec.lstrip("\n")
@@ -169,21 +203,61 @@ def check_range(cwd: Path, *, base: str | None = None, head: str = "HEAD") -> di
         if len(parts) != 7:
             continue
         sha, parents, a_name, a_email, c_name, c_email, body = parts
-        checked += 1
-        ok, reason = validate_commit(
-            sha=sha,
-            parents=parents,
-            author_name=a_name,
-            author_email=a_email,
-            committer_name=c_name,
-            committer_email=c_email,
-            body=body,
+        commits.append(
+            {
+                "sha": sha,
+                "parents": parents,
+                "author_name": a_name,
+                "author_email": a_email,
+                "committer_name": c_name,
+                "committer_email": c_email,
+                "body": body,
+            }
         )
-        if not ok:
-            subject = body.strip().splitlines()[0] if body.strip() else "(empty message)"
-            failures.append({"sha": sha, "subject": subject, "reason": reason, "author": f"{a_name} <{a_email}>"})
 
-    return {"ok": len(failures) == 0, "base": base_ref, "head": head, "checked": checked, "failures": failures}
+    # First pass: validate each commit and collect remediation claims from valid signed commits.
+    remediated: set[tuple[str, str, str]] = set()
+    pending_failures: list[tuple[dict[str, str], str]] = []
+    for commit in commits:
+        ok, reason = validate_commit(
+            sha=commit["sha"],
+            parents=commit["parents"],
+            author_name=commit["author_name"],
+            author_email=commit["author_email"],
+            committer_name=commit["committer_name"],
+            committer_email=commit["committer_email"],
+            body=commit["body"],
+        )
+        if ok:
+            if len(commit["parents"].split()) < 2:
+                remediated.update(
+                    _extract_remediations(
+                        author_name=commit["author_name"],
+                        author_email=commit["author_email"],
+                        body=commit["body"],
+                    )
+                )
+        else:
+            pending_failures.append((commit, reason))
+
+    # Second pass: drop failures covered by a valid remediation commit in the same range.
+    failures: list[dict[str, str]] = []
+    for commit, reason in pending_failures:
+        key = (commit["sha"].lower(), commit["author_name"].lower(), commit["author_email"].lower())
+        if key in remediated:
+            continue
+        body = commit["body"]
+        subject = body.strip().splitlines()[0] if body.strip() else "(empty message)"
+        failures.append(
+            {
+                "sha": commit["sha"],
+                "subject": subject,
+                "reason": reason,
+                "author": f"{commit['author_name']} <{commit['author_email']}>",
+            }
+        )
+
+    return {"ok": len(failures) == 0, "base": base_ref, "head": head, "checked": len(commits), "failures": failures}
 
 
 def cmd_install_hook(args: argparse.Namespace) -> int:

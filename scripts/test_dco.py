@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -14,6 +15,16 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import dco  # noqa: E402
+
+
+def _isolated_git_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = str(home / "empty-gitconfig")
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -43,6 +54,13 @@ def _init_repo(path: Path) -> None:
 
 
 class DcoHookAndCheckerTest(unittest.TestCase):
+    def setUp(self):
+        self._env_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._env_dir.cleanup)
+        isolated = _isolated_git_env(Path(self._env_dir.name))
+        self._env_patch = mock.patch.dict(os.environ, isolated, clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
     def test_install_hook_lifecycle_and_safety_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -109,10 +127,19 @@ class DcoHookAndCheckerTest(unittest.TestCase):
             self.assertIn("Signed-off-by: Alice Example <alice@example.com>", msg3)
             self.assertNotIn("Signed-off-by: Bob Contrib <bob@example.com>", msg3)
 
-            # Local DCO checker passes on all three commits (including committer-signed --author commit).
+            # Custom trailer.separators='=' must not break Signed-off-by formatting.
+            _git(wt, "config", "trailer.separators", "=")
+            (wt / "d.txt").write_text("sep\n", encoding="utf-8")
+            _git(wt, "add", "d.txt")
+            _git(wt, "commit", "-m", "feat: add d with custom separator")
+            msg4 = _git(wt, "log", "-1", "--format=%B").stdout
+            self.assertIn("Signed-off-by: Alice Example <alice@example.com>", msg4)
+            self.assertNotIn("Signed-off-by=", msg4)
+
+            # Local DCO checker passes on all four commits (including committer-signed --author commit).
             res = dco.check_range(wt, base="main", head="HEAD")
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["checked"], 3)
+            self.assertEqual(res["checked"], 4)
 
             # Merge commit is not signed by the hook and stays exempt in checker.
             (repo / "main-only.txt").write_text("main\n", encoding="utf-8")
@@ -179,6 +206,58 @@ class DcoHookAndCheckerTest(unittest.TestCase):
             _git(repo, "commit", "--amend", "-s", "-m", "chore: properly signed")
             res5 = dco.check_range(repo, base="main", head="HEAD")
             self.assertTrue(res5["ok"], res5)
+
+    def test_checker_honors_individual_and_third_party_remediation_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            _git(repo, "checkout", "-b", "feat/remediate")
+
+            # 1. Unsigned commit by Alice.
+            (repo / "a.txt").write_text("a\n", encoding="utf-8")
+            _git(repo, "add", "a.txt")
+            _git(repo, "commit", "-m", "feat: unsigned by alice")
+            alice_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            # 2. Unsigned commit by Bob.
+            (repo / "b.txt").write_text("b\n", encoding="utf-8")
+            _git(repo, "add", "b.txt")
+            _git(repo, "commit", "--author", "Bob Contrib <bob@example.com>", "-m", "feat: unsigned by bob")
+            bob_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+            # Both fail initially.
+            res_before = dco.check_range(repo, base="main", head="HEAD")
+            self.assertFalse(res_before["ok"])
+            self.assertEqual(len(res_before["failures"]), 2)
+
+            # An unsigned remediation commit must NOT clear earlier failures.
+            _git(
+                repo,
+                "commit",
+                "--allow-empty",
+                "-m",
+                f"chore: unsigned remediation\n\nI, Alice Example <alice@example.com>, hereby add my Signed-off-by to this commit: {alice_sha}",
+            )
+            res_unsigned_rem = dco.check_range(repo, base="main", head="HEAD")
+            self.assertFalse(res_unsigned_rem["ok"])
+            self.assertEqual(len(res_unsigned_rem["failures"]), 3)
+
+            # Sign the remediation commit properly with both individual and third-party remediation lines.
+            _git(
+                repo,
+                "commit",
+                "--amend",
+                "--allow-empty",
+                "-s",
+                "-m",
+                "chore: add DCO remediation",
+                "-m",
+                f"I, Alice Example <alice@example.com>, hereby add my Signed-off-by to this commit: {alice_sha}\n"
+                f"On behalf of Bob Contrib <bob@example.com>, I, Alice Example <alice@example.com>, hereby add my Signed-off-by to this commit: {bob_sha}",
+            )
+            res_after = dco.check_range(repo, base="main", head="HEAD")
+            self.assertTrue(res_after["ok"], res_after)
+            self.assertEqual(res_after["checked"], 3)
 
     def test_hook_file_is_executable_in_repo(self):
         hook_src = REPO_ROOT / dco.HOOK_SOURCE_REL
