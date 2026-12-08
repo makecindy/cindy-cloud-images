@@ -54,5 +54,5 @@ fi
 # come from trailer.ifExists / trailer.ifMissing, and a developer who set those
 # to doNothing would silently get unsigned commits whenever a message already
 # carries somebody else's sign-off.
-git interpret-trailers --if-exists addIfDifferent --if-missing add \
+git -c trailer.separators=: interpret-trailers --if-exists addIfDifferent --if-missing add \
   --trailer "Signed-off-by: $SIGNOFF" --in-place "$MSG_FILE"
