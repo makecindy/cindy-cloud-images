@@ -2,6 +2,7 @@
 test:
 	bash -n desktop/install-desktop.sh
 	bash -n desktop/install-appearance.sh
+	bash -n common/region.sh
 	sh -n common/configure-host-baseline.sh
 	sh -n host/host-keyring.sh
 	sh -n host/install-host-dependencies.sh
