@@ -9,7 +9,7 @@
 | 自动登录和开机启动 | XFCE 启动 Cindy，交付时绑定购买者的账号 | systemd 用户服务先完成注册，再启动 Host |
 | 操作电脑 | 独立的 X11 会话，包含 XTest 输入、剪贴板工具、AT-SPI 和用户 D-Bus | 终端和后台任务 |
 | 浏览器 | Chrome Stable 预装并处理网页链接，Firefox 可选。Cindy 可发现本机 Chrome | 由具体任务安装所需浏览器 |
-| 文件与开发 | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq | 随 Host 制品提供 Node 运行时，项目工具按任务准备 |
+| 文件与开发 | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq、build-essential、Python 3/venv/pip、Node.js LTS（含 corepack）、uv、mise、GitHub CLI (`gh`)、Docker Engine + Compose/Buildx | 同左共用开发工具与 Docker Engine（`common/install-dev-tools.sh`），以及随 Host 制品提供的 Node 运行时 |
 | 语言与显示 | 交付参数决定初始语言、时区和分辨率。预装中文字体和 emoji 字体 | 随 Ubuntu 基础环境 |
 | 区域 | 同一镜像带国内版和国际版，按交付写入的区域文件启动其一，首次登录成功后删除另一个，见下文 | 每次启动运行区域文件指定的发行包，首次登录成功后删除另一个 |
 | Cindy 更新 | 首次开机装上最新正式版；之后由 Cindy 自己更新，无人值守时空闲安装，见下文 | 固定为镜像里的版本 |
@@ -31,8 +31,8 @@ Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会
 - **系统会话**。X11 屏幕、输入、剪贴板和无障碍接口准备在当前桌面用户的会话内。X11 使用会话认证，关闭 TCP 监听。Chrome 以桌面用户运行，保留浏览器沙箱。Cindy 和浏览器的密钥环由每台机器独立创建。
 - **账号与设备**。内测客户端在确认开通凭证、企业及成员归属后，按用户选择的可控桌面打开同账号控制和远程桌面。镜像内保持空账号和空设备状态。撤销权限通过 Cindy 设备设置生效。
 - **数据与第三方应用**。浏览器原有会话、第三方账号、模型凭据、共享目录及浏览器插件授权都随实际用户和任务。遇到权限请求时走 Cindy 或对应网站的正常授权。
-- **SSH 与主机防火墙基线**。sshd 只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，不接受密码和 root 登录。机主的设备公钥由机器上的 Cindy 写进这个文件，文件第一行带 Cindy 的标记；没有标记的文件视为手动维护，镜像不动它。`ExposeAuthInfo yes` 让每个会话带上它用的公钥，设备被撤权时 Cindy 能只断开那台设备的会话。开机时 `cindy-ssh-access-gate.service` 在 sshd 接受连接前把 Cindy 写的公钥列表暂存为 `.held`，Cindy 重新核对设备名单后写回并删除暂存；开机 10 分钟后 Cindy 仍未写回时，`cindy-ssh-access-release.timer` 恢复暂存的列表，机主仍能登录修复。两个单元都以 ubuntu 用户运行。两套镜像构建时都会执行 `common/configure-host-baseline.sh`：用 `usermod -p '*' ubuntu` 禁用 `ubuntu` 密码登录（保留 SSH 公钥登录与免密 sudo），并启用 `ufw`（默认拒绝入站、放行出站、仅放行 TCP 22）且设为开机自启；用户后续可在机内按需用 `ufw` 自行开关端口。封存脚本会拒绝未禁用 `ubuntu` 密码或未按此启用 `ufw` 的镜像。
-- **后续单独验收**。音频转发、麦克风和摄像头、中文输入法、办公套件及开发语言工具链按场景增加。桌面代理是否能读取和操作无障碍树，取决于客户端能力以及具体应用的支持，需要使用实际发布包验证。
+- **SSH 与主机防火墙基线**。sshd 只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，不接受密码和 root 登录。机主的设备公钥由机器上的 Cindy 写进这个文件，文件第一行带 Cindy 的标记；没有标记的文件视为手动维护，镜像不动它。`ExposeAuthInfo yes` 让每个会话带上它用的公钥，设备被撤权时 Cindy 能只断开那台设备的会话。开机时 `cindy-ssh-access-gate.service` 在 sshd 接受连接前把 Cindy 写的公钥列表暂存为 `.held`，Cindy 重新核对设备名单后写回并删除暂存；开机 10 分钟后 Cindy 仍未写回时，`cindy-ssh-access-release.timer` 恢复暂存的列表，机主仍能登录修复。两个单元都以 ubuntu 用户运行。两套镜像构建时都会执行 `common/configure-host-baseline.sh`：用 `usermod -p '*' ubuntu` 禁用 `ubuntu` 密码登录（保留 SSH 公钥登录与免密 sudo），启用 `ufw`（默认拒绝入站、放行出站、仅放行 TCP 22）且设为开机自启，并在 `/etc/ufw/after.rules` 与 `/etc/ufw/after6.rules` 写入持久化 `DOCKER-USER` 规则（配合 `/etc/docker/daemon.json` 默认 `"ip": "127.0.0.1"`，防止 Docker 发布端口绕过 UFW 对外部或 VPC 暴露）；用户后续可在机内按需用 `ufw` / `ufw route allow` 自行开关端口。封存脚本会拒绝未禁用 `ubuntu` 密码、未按此启用 `ufw` / `DOCKER-USER` 基线或未限制 Docker 默认绑定的镜像，并清理 `/var/lib/docker/engine-id` 与旧版 `/etc/docker/key.json`。
+- **后续单独验收**。音频转发、麦克风和摄像头及办公套件按场景增加；开发工具链与 Docker 已随 `common/install-dev-tools.sh` 静默预装（不预装中文输入法或远程剪贴板守护进程，相关能力由远程桌面与本机输入协同处理）。桌面代理是否能读取和操作无障碍树，取决于客户端能力以及具体应用的支持，需要使用实际发布包验证。
 
 ## 构建与发布
 
