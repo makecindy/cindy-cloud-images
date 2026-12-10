@@ -37,9 +37,12 @@ case $(dpkg --print-architecture) in
 esac
 if $prepare_only; then
   install -d -m 755 /etc/ssh/sshd_config.d
+  # Only the owner's device keys. No user CA either: a cloud's browser SSH (Lightsail adds one to
+  # sshd_config at launch) would otherwise sign its own way in. This file is read first, so it wins.
   cat >/etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf <<'SSH'
 AuthorizedKeysFile .ssh/cindy-owner-authorized-keys
 AuthorizedKeysCommand none
+TrustedUserCAKeys none
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no

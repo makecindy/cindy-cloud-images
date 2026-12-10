@@ -39,7 +39,7 @@
 | **Cindy 更新** | 首次开机装上最新正式版，之后空闲时自动安装更新 | 固定为镜像里的版本 |
 | **外观** | Cindy Whisper 壁纸、深色窗口，底栏固定 Cindy、Chrome、文件和终端 | — |
 
-每台机器都有自己的身份。封存镜像时会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，镜像里还留着注册文件、密钥环状态或浏览器配置时拒绝封存。SSH 只接受机主设备的公钥，由机器上的 Cindy 维护。两套配方都会禁用 `ubuntu` 的系统密码登录（`usermod -p '*' ubuntu`，保留 SSH 公钥登录和免密 sudo）并默认开启 `ufw` 防火墙（默认拒绝所有入站、放行出站、仅放行 TCP 22），用户在机内启动的服务默认不对外暴露，需要对外开放端口时可自行用 `ufw` 放行；封存时会校验这两项基线。
+每台机器都有自己的身份。封存镜像时会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，镜像里还留着注册文件、密钥环状态或浏览器配置时拒绝封存。SSH 只接受机主设备的公钥，由机器上的 Cindy 维护，也不认任何用户证书颁发机构签发的证书（比如 Lightsail 网页 SSH 用的那个）。两套配方都会禁用 `ubuntu` 的系统密码登录（`usermod -p '*' ubuntu`，保留 SSH 公钥登录和免密 sudo）并默认开启 `ufw` 防火墙（默认拒绝所有入站、放行出站、仅放行 TCP 22），用户在机内启动的服务默认不对外暴露，需要对外开放端口时可自行用 `ufw` 放行；封存时会校验这两项基线。
 
 ## 从干净的 Ubuntu 到开箱即用
 
@@ -167,14 +167,26 @@ python3 host/build-update-command.py --output update.sh -- \
 sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 ```
 
-两种镜像都把 sshd 限制为只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，这个文件由机器上的 Cindy 为机主的设备维护；镜像还装有一个开机闸门（`common/ssh_access_gate.py`），在 Cindy 重新核对设备名单之前，先扣住 Cindy 写入的公钥列表。封存时发现已知的 Cindy 注册文件、密钥环状态、浏览器配置、Snap 凭据或区域文件会拒绝继续。桌面镜像必须带有两个用户级安装（`cindy-cn` 和 `cindy-global`），标记和构建身份与区域一致，里面只有发行文件，并且没有注册过的 Cindy 菜单项；Host 镜像的服务必须在一个 `cn` 和一个 `global` 发行包之间选择；两种镜像都必须装好「首次登录成功后才删除没选中的发行包」。封存会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，让每台新机器都以自己的身份启动。打快照前先卸载封存好的卷。用 [Cindy 交付验收清单](docs/cindy-readiness.md)验收一次性克隆机，并记录发布凭据。
+两种镜像都把 sshd 限制为只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，这个文件由机器上的 Cindy 为机主的设备维护，并设置 `TrustedUserCAKeys none`，云厂商的用户证书也登不进来；镜像还装有一个开机闸门（`common/ssh_access_gate.py`），在 Cindy 重新核对设备名单之前，先扣住 Cindy 写入的公钥列表。sshd 设置会接受机主公钥以外的登录方式时拒绝封存；发现已知的 Cindy 注册文件、密钥环状态、浏览器配置、Snap 凭据或区域文件会拒绝继续。桌面镜像必须带有两个用户级安装（`cindy-cn` 和 `cindy-global`），标记和构建身份与区域一致，里面只有发行文件，并且没有注册过的 Cindy 菜单项；Host 镜像的服务必须在一个 `cn` 和一个 `global` 发行包之间选择；两种镜像都必须装好「首次登录成功后才删除没选中的发行包」。封存会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，让每台新机器都以自己的身份启动。打快照前先卸载封存好的卷。用 [Cindy 交付验收清单](docs/cindy-readiness.md)验收一次性克隆机，并记录发布凭据。
+
+### 没有救援系统的云（AWS Lightsail）
+
+Lightsail 的系统盘不能拆下来挂到别的机器，也没有救援系统，找不到另一台机器来封存。改为让制镜机在自己的下一次开机里封存。把仓库检出和下载的发行包放在 `/tmp`、`/var/tmp`、`/root` 或 `/home/ubuntu` 下，在制镜机上准备好镜像（Host 镜像把 `/` bind-mount 到单独的挂载点，对它运行 `prepare-host-image.py --root`），然后布置封存并重启：
+
+```sh
+sudo python3 common/seal-on-next-boot.py --remove /tmp/cindy-cloud-images --remove /tmp/cindy-release
+sudo reboot
+```
+
+下一次开机时，在刷新随机种子之后、cloud-init、网络和任何会话启动之前，一个一次性单元先删掉自己和列出的构建残留，把根文件系统 bind-mount 到单独的挂载点，在那里运行 `seal-offline-image.py`，然后不停止任何服务直接关机。对关机状态的实例打快照。封存拒绝镜像时，制镜机照常开机，原因写在 `/var/lib/cindy-cloud-seal-refused`。准备好的镜像里 sshd 只认机主公钥列表，所以这个单元会把制镜机自己的 `authorized_keys` 复制到 `~ubuntu/.ssh/cindy-owner-authorized-keys`，让你还能登录修复；修好后先删掉这个文件，再重新布置封存。AWS 的完整步骤见[制镜机维护](docs/builder-maintenance.md#aws-lightsail)。
 
 ## 仓库结构
 
 ```text
 desktop/   桌面镜像：安装脚本、首次开机的激活与更新、XFCE 外观
 host/      Host 镜像：发行包安装脚本、已交付机器的原地更新和每台机器独立的密钥环设置
-common/    两种镜像共用：离线封存、SSH 访问闸门、区域读取脚本和没选中区域的清理
+common/    两种镜像共用：离线封存（或在制镜机下次开机时封存）、SSH 访问闸门、区域读取脚本和没选中区域的清理
+scripts/   本地开发辅助工具（DCO 签名 Hook 安装与提交自查）
 docs/      交付验收清单和制镜机维护
 ```
 
