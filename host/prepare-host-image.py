@@ -174,11 +174,13 @@ profile cindy-host-chromium-{expected} /opt/cindy-cloud-host/{expected}/{CHROMIU
         root, script.parent / "check-chromium",
         Path(__file__).with_name("check-host-chromium.sh").read_text(), 0o755
     )
+    # Only the owner's device keys. No user CA either: a cloud's browser SSH (Lightsail adds one to
+    # sshd_config at launch) would otherwise sign its own way in. This file is read first, so it wins.
     ssh_access_gate.write_file(
         root,
         root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf",
         "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\n"
-        "AuthorizedKeysCommand none\nPermitRootLogin no\n"
+        "AuthorizedKeysCommand none\nTrustedUserCAKeys none\nPermitRootLogin no\n"
         "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
         "ExposeAuthInfo yes\n",
         0o644,

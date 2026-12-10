@@ -110,6 +110,7 @@ class HostImageTest(unittest.TestCase):
         sshd = root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
         self.assertIn("AuthorizedKeysFile .ssh/cindy-owner-authorized-keys", sshd.read_text())
         self.assertIn("ExposeAuthInfo yes", sshd.read_text())
+        self.assertIn("TrustedUserCAKeys none\n", sshd.read_text())
         self.assertTrue((root / "etc/systemd/system/sockets.target.wants/cindy-ssh-access-gate.service").is_symlink())
         outside = self.work / "outside"
         outside.write_text("outside")

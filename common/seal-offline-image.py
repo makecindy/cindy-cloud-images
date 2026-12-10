@@ -92,6 +92,21 @@ def check_removal(root, checked, owner, releases):
         raise ValueError("The unused region's release removal is not installed for both releases")
 
 
+OWNER_SSH = "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
+OWNER_SSH_LINES = (
+    "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys",
+    # A certificate from a cloud's user CA (Lightsail's browser SSH) would bypass the owner's keys.
+    "TrustedUserCAKeys none",
+)
+
+
+def _verify_owner_ssh(checked):
+    conf = checked(OWNER_SSH)
+    lines = conf.read_text().splitlines() if conf.is_file() else []
+    if any(line not in lines for line in OWNER_SSH_LINES):
+        raise ValueError("sshd must accept only the owner's keys, and no user CA, before sealing")
+
+
 def _verify_host_baseline(root, checked):
     shadow = checked("etc/shadow")
     if not shadow.is_file():
@@ -165,6 +180,7 @@ def seal(root):
     if not checked("usr/local/lib/cindy-cloud/region").is_file():
         raise ValueError("Region reader missing")
     _verify_host_baseline(root, checked)
+    _verify_owner_ssh(checked)
     owner = checked("home/ubuntu")
     for name in (
         ".local/share/keyrings",
