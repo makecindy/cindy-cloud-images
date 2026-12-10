@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,9 +126,23 @@ class SealOnNextBootTest(unittest.TestCase):
                           (root / "var/lib/cindy-cloud-seal-refused").read_text())
             for gone in (UNIT, WANTS, "var/lib/cindy-cloud-seal", "tmp/cindy-cloud-images"):
                 self.assertFalse((root / gone).exists(), gone)
-            self.assertTrue((root / "home/ubuntu/.ssh/authorized_keys").exists())
+            build_keys = root / "home/ubuntu/.ssh/authorized_keys"
+            owner_keys = root / "home/ubuntu/.ssh/cindy-owner-authorized-keys"
+            self.assertTrue(build_keys.exists())
+            self.assertEqual(owner_keys.read_bytes(), build_keys.read_bytes())
+            self.assertEqual(owner_keys.stat().st_mode & 0o777, 0o600)
+            self.assertIn("delete it before arming again", (root / "var/lib/cindy-cloud-seal-refused").read_text())
             self.assertTrue((root / "etc/ssh/ssh_host_ed25519_key").exists())
             self.assertEqual((root / "etc/machine-id").read_text(), "builder\n")
+
+            shutil.rmtree(root / "home/ubuntu/.config/Cindy")
+            with self.assertRaisesRegex(ValueError, "cindy-owner-authorized-keys"):
+                module.arm(root)
+            owner_keys.unlink()
+            module.arm(root)
+            self.assertEqual(module.run(root, machine.bind, machine.unbind, machine.poweroff), 0)
+            self.assertFalse(build_keys.exists())
+            self.assertFalse(owner_keys.exists())
 
 
     def test_skips_leftovers_already_gone_but_never_follows_a_link(self):

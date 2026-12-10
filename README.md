@@ -45,7 +45,8 @@ running, so its owner can hand it work from their own Cindy account right away.
 Every machine starts as its own. Sealing removes builder identities, SSH host
 keys and cloud-init state, and refuses an image that still carries enrollment
 files, keyring state or browser profiles. SSH accepts only the owner's device
-keys, which Cindy on the machine maintains. Both recipes disable `ubuntu`
+keys, which Cindy on the machine maintains, and no certificate from any user CA
+(such as the one behind Lightsail's browser SSH). Both recipes disable `ubuntu`
 password login (`usermod -p '*' ubuntu`, preserving SSH key login and
 passwordless sudo) and enable `ufw` by default (deny incoming, allow outgoing,
 allow TCP 22) so services started on the machine stay closed until the user
@@ -171,14 +172,25 @@ For either image, seal the **powered-off image** on the separate machine. Use a 
 sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 ```
 
-Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which Cindy on the machine maintains for the owner's devices, and install a boot gate (`common/ssh_access_gate.py`) that holds a Cindy-written key list until Cindy has rechecked the device list. Sealing rejects known Cindy enrollment files, keyring state, browser profiles, Snap credentials and a region file. A Desktop image must contain both user installations (`cindy-cn` and `cindy-global`) with matching markers and build identities, holding nothing but release files, and no registered Cindy menu entry. A Host image's service must choose between a `cn` and a `global` release. Both images must remove the unused release only after the first sign-in. Sealing clears builder identities, SSH host keys and cloud-init state so each new instance starts with its own identity. Unmount the sealed volume before snapshotting it. Use the [Cindy readiness checklist](docs/cindy-readiness.md) to validate disposable clones and record the release evidence.
+Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which Cindy on the machine maintains for the owner's devices, with `TrustedUserCAKeys none` so no cloud's user CA can sign its way in, and install a boot gate (`common/ssh_access_gate.py`) that holds a Cindy-written key list until Cindy has rechecked the device list. Sealing rejects an image whose sshd settings would accept more than the owner's keys, known Cindy enrollment files, keyring state, browser profiles, Snap credentials and a region file. A Desktop image must contain both user installations (`cindy-cn` and `cindy-global`) with matching markers and build identities, holding nothing but release files, and no registered Cindy menu entry. A Host image's service must choose between a `cn` and a `global` release. Both images must remove the unused release only after the first sign-in. Sealing clears builder identities, SSH host keys and cloud-init state so each new instance starts with its own identity. Unmount the sealed volume before snapshotting it. Use the [Cindy readiness checklist](docs/cindy-readiness.md) to validate disposable clones and record the release evidence.
+
+### Clouds without a rescue system (AWS Lightsail)
+
+A Lightsail system disk can be neither detached nor reached from a rescue system, so there is no separate machine to seal it on. Seal the builder in its own next boot instead. Keep the checkout and downloads under `/tmp`, `/var/tmp`, `/root` or `/home/ubuntu`, prepare the image on the builder (for a Host image, run `prepare-host-image.py` with `--root` on a bind mount of `/`), then arm the seal and reboot:
+
+```sh
+sudo python3 common/seal-on-next-boot.py --remove /tmp/cindy-cloud-images --remove /tmp/cindy-release
+sudo reboot
+```
+
+Early in that boot, after the random seed is refreshed and before cloud-init, networking or any session starts, a one-shot unit removes itself and the listed leftovers, bind-mounts the root filesystem on a mount point of its own, runs `seal-offline-image.py` there, and powers off without stopping services. Snapshot the stopped instance. If sealing refuses the image, the builder boots normally and `/var/lib/cindy-cloud-seal-refused` gives the reason. The prepared sshd accepts only the owner key list, so the unit copies the builder's own `authorized_keys` into `~ubuntu/.ssh/cindy-owner-authorized-keys` to let you back in; delete that file after fixing the image, before arming again. See [builder maintenance](docs/builder-maintenance.md#aws-lightsail) for the AWS steps.
 
 ## Repository layout
 
 ```text
 desktop/   Desktop image: installer, first-boot activation and update, XFCE appearance
 host/      Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
-common/    Shared by both images: offline sealing, the SSH access gate, the region reader and the unused region's removal
+common/    Shared by both images: offline sealing (or sealing in the builder's next boot), the SSH access gate, the region reader and the unused region's removal
 scripts/   Local contributor helpers (DCO hook installer and commit checker)
 docs/      Readiness checklist and builder maintenance
 ```

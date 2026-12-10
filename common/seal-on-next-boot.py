@@ -6,8 +6,8 @@ Lightsail). Arm it on the prepared builder and reboot. Before cloud-init, networ
 session starts, a one-shot unit removes itself and the listed build leftovers, bind-mounts the
 root filesystem on a mount point of its own, runs seal-offline-image.py there, and powers off
 without stopping services, so nothing writes builder state back. Snapshot the stopped instance.
-When sealing refuses the image, the builder boots normally and /var/lib/cindy-cloud-seal-refused
-says why.
+When sealing refuses the image, the builder boots normally, /var/lib/cindy-cloud-seal-refused says
+why, and the build's own SSH key is let back in through the owner key list so it can be fixed.
 """
 
 from argparse import SUPPRESS, ArgumentParser
@@ -23,6 +23,8 @@ HERE = Path(__file__).resolve().parent
 UNIT = "cindy-cloud-seal.service"
 STAGE = "var/lib/cindy-cloud-seal"
 REFUSED = "var/lib/cindy-cloud-seal-refused"
+BUILD_KEYS = "home/ubuntu/.ssh/authorized_keys"
+OWNER_KEYS = "home/ubuntu/.ssh/cindy-owner-authorized-keys"
 MOUNT = Path("/run/cindy-cloud-seal/root")
 # Where a build keeps its checkout and downloads. Nothing else is removed on its behalf.
 REMOVABLE = ("tmp", "var/tmp", "root", "home/ubuntu")
@@ -72,6 +74,9 @@ def arm(root, removals=()):
         for runtime in ("host", "desktop")
     ):
         raise ValueError("Prepare the Host or desktop image before arming the seal")
+    owner_keys = _inside(root, OWNER_KEYS)
+    if owner_keys.exists() or owner_keys.is_symlink():
+        raise ValueError("Delete /" + OWNER_KEYS + " (it let you back into a refused builder) before arming")
     plan = {"remove": [removable(root, raw) for raw in removals]}
     stage = _inside(root, STAGE)
     if stage.is_symlink():
@@ -121,6 +126,21 @@ def _remove(root, raw):
         target.unlink()
 
 
+def _readmit_build_key(root):
+    """The prepared builder's sshd accepts only the owner key list, which is still empty. Without
+    this, a refused builder could not be reached to fix it. Sealing refuses the list."""
+    keys = _inside(root, BUILD_KEYS)
+    owner_keys = _inside(root, OWNER_KEYS)
+    if keys.is_symlink() or not keys.is_file() or owner_keys.exists() or owner_keys.is_symlink():
+        return False
+    stat = keys.stat()
+    shutil.copyfile(keys, owner_keys)
+    os.chmod(owner_keys, 0o600)
+    if os.geteuid() == 0:
+        os.chown(owner_keys, stat.st_uid, stat.st_gid)
+    return True
+
+
 def run(root, bind, unbind, poweroff):
     stage = _inside(root, STAGE)
     plan = json.loads((stage / "plan.json").read_text())
@@ -139,6 +159,8 @@ def run(root, bind, unbind, poweroff):
         if bound:
             unbind()
         reason = f"{type(error).__name__}: {error}"
+        if _readmit_build_key(root):
+            reason += f"\nThe build's SSH key can sign in again through /{OWNER_KEYS}; delete it before arming again."
         refused.write_text(reason + "\n")
         print("Sealing refused the image; the builder boots normally. " + reason, file=sys.stderr)
         return 1
@@ -182,6 +204,6 @@ if __name__ == "__main__":
         p.error(str(error))
     print(
         "Armed. Reboot now: early in the next boot the builder seals itself and powers off; then "
-        "snapshot the stopped instance. If sealing refuses the image, the builder boots normally "
-        "and /" + REFUSED + " says why."
+        "snapshot the stopped instance. If sealing refuses the image, the builder boots normally, "
+        "/" + REFUSED + " says why, and your SSH key still signs in."
     )
