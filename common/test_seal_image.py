@@ -178,6 +178,17 @@ class SealImageTest(unittest.TestCase):
                 while parent != root / "home/ubuntu" and not any(parent.iterdir()):
                     parent.rmdir()
                     parent = parent.parent
+            # Installed for root as well: docker login and gh auth login leave credentials there.
+            for name in ("root/.docker/config.json", "root/.config/gh/hosts.yml"):
+                root_state = write(name)
+                with self.assertRaisesRegex(ValueError, "Root credentials"):
+                    module.seal(root)
+                self.assertTrue(root_state.exists() and host_key.exists())
+                root_state.unlink()
+                parent = root_state.parent
+                while parent != root / "root" and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
             snap_state = write("var/lib/snapd/state.json", '{"data":{"auth":{"device":{"key-id":"builder"}}}}')
             with self.assertRaisesRegex(ValueError, "Snap account or device"):
                 module.seal(root)

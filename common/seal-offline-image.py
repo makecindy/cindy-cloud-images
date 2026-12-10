@@ -262,6 +262,11 @@ def seal(root):
     ):
         if checked(str(owner.relative_to(root) / name)).exists():
             raise ValueError("User or enrollment material present in builder: " + name)
+    # docker and gh are installed for root too; an authenticated builder leaves credentials there.
+    root_owner = checked("root")
+    for name in (".docker/config.json", ".config/gh"):
+        if checked(str(root_owner.relative_to(root) / name)).exists():
+            raise ValueError("Root credentials present in builder: " + name)
     # Any Cindy profile, and desktop entries activation registers for the selected region only.
     for pattern in (".config/Cindy*", ".local/share/applications/com.xd.cindy.user.*"):
         found = sorted(owner.glob(pattern))
