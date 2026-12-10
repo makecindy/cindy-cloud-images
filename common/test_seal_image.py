@@ -20,6 +20,12 @@ spec.loader.exec_module(removal)
 
 HOST_DIGESTS = {"cn": "c" * 64, "global": "9" * 64}
 RELEASE = "0.1.146-" + "a" * 64
+# Ubuntu 24.04 cloud image layout, with the line Lightsail appends for its browser SSH.
+SSHD_CONFIG = (
+    "Include /etc/ssh/sshd_config.d/*.conf\n\n#PermitRootLogin prohibit-password\n"
+    "KbdInteractiveAuthentication no\nUsePAM yes\nSubsystem sftp /usr/lib/openssh/sftp-server\n"
+    "TrustedUserCAKeys /etc/ssh/lightsail_instance_ca.pub\n"
+)
 OWNER_SSH = (
     "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\nAuthorizedKeysCommand none\n"
     "TrustedUserCAKeys none\nPermitRootLogin no\nPasswordAuthentication no\n"
@@ -104,7 +110,9 @@ def write_valid_baseline(root):
     write("etc/default/ufw", 'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n')
     write("etc/ufw/user.rules", ufw_rules("ufw"))
     write("etc/ufw/user6.rules", ufw_rules("ufw6"))
+    write("etc/ssh/sshd_config", SSHD_CONFIG)
     write("etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf", OWNER_SSH)
+    write("etc/ssh/sshd_config.d/60-cloudimg-settings.conf", "PasswordAuthentication no\n")
     wants = root / "etc/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
     link = wants / "ufw.service"
@@ -378,6 +386,53 @@ class SealImageTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "only the owner's keys"):
                         module.seal(root)
                     self.assertTrue(host_key.exists())
+
+        main = "etc/ssh/sshd_config"
+        include = "Include /etc/ssh/sshd_config.d/*.conf\n"
+        effective = {
+            "an earlier CA in the same file": (conf, "TrustedUserCAKeys /etc/ssh/ca.pub\n" + OWNER_SSH),
+            "an earlier key list in the same file": (
+                conf, "AuthorizedKeysFile .ssh/authorized_keys\n" + OWNER_SSH),
+            "a drop-in read before the owner's": (
+                "etc/ssh/sshd_config.d/00-a-cloud.conf", "TrustedUserCAKeys /etc/ssh/ca.pub\n"),
+            "a CA before the Include": (main, "TrustedUserCAKeys /etc/ssh/ca.pub\n" + SSHD_CONFIG),
+            "the owner list only for some logins": (
+                main, SSHD_CONFIG.replace(include, "Match User ubuntu\n" + include)),
+            "a Match block of its own": (conf, "Match Address 10.0.0.0/8\n" + OWNER_SSH),
+        }
+        for label, (name, content) in effective.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                write = write_valid_baseline(root)
+                prepare_host(root)
+                write("etc/machine-id")
+                host_key = write("etc/ssh/ssh_host_ed25519_key")
+                write(name, content)
+                with self.assertRaisesRegex(ValueError, "owner's keys|under Match"):
+                    module.seal(root)
+                self.assertTrue(host_key.exists())
+
+        for label, (name, content) in {
+            "keywords in any case and with =": (conf, OWNER_SSH.replace(
+                "TrustedUserCAKeys none", "trustedusercakeys=None")),
+            "the owner settings in the main file": (main, OWNER_SSH + SSHD_CONFIG),
+        }.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                write = write_valid_baseline(root)
+                prepare_host(root)
+                write("etc/machine-id")
+                write(name, content)
+                module.seal(root)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write = write_valid_baseline(root)
+            prepare_host(root)
+            write("etc/machine-id")
+            (root / main).unlink()
+            with self.assertRaisesRegex(ValueError, "only the owner's keys"):
+                module.seal(root)
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

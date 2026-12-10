@@ -92,18 +92,54 @@ def check_removal(root, checked, owner, releases):
         raise ValueError("The unused region's release removal is not installed for both releases")
 
 
-OWNER_SSH = "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
-OWNER_SSH_LINES = (
-    "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys",
-    # A certificate from a cloud's user CA (Lightsail's browser SSH) would bypass the owner's keys.
-    "TrustedUserCAKeys none",
-)
+# What sshd must end up using, for every login. A certificate from a cloud's user CA (Lightsail's
+# browser SSH) would otherwise get past the owner's keys.
+OWNER_SSH = {
+    "authorizedkeysfile": ".ssh/cindy-owner-authorized-keys",
+    "trustedusercakeys": "none",
+}
+SSHD_SETTING = re.compile(r"(\S+?)(?:\s*=\s*|\s+)(.*)$")
 
 
-def _verify_owner_ssh(checked):
-    conf = checked(OWNER_SSH)
-    lines = conf.read_text().splitlines() if conf.is_file() else []
-    if any(line not in lines for line in OWNER_SSH_LINES):
+def _sshd_settings(path):
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            match = SSHD_SETTING.match(line)
+            key, value = (match.group(1), match.group(2).strip()) if match else (line, "")
+            yield key.lower(), value
+
+
+def _verify_owner_ssh(root, checked):
+    """Reads the image's sshd configuration the way sshd does: the first value of a setting wins,
+    Include expands in place in name order, and a setting under Match applies only to some logins."""
+    effective = {}
+
+    def read(name, conditional, depth):
+        if depth > 8:
+            raise ValueError("sshd configuration includes nest too deeply")
+        path = checked(name)
+        if not path.is_file():
+            raise ValueError("sshd must accept only the owner's keys, and no user CA, before sealing")
+        for key, value in _sshd_settings(path):
+            if key == "match":
+                conditional = True
+            elif key == "include":
+                for pattern in value.split():
+                    pattern = pattern.strip('"')
+                    pattern = pattern[1:] if pattern.startswith("/") else "etc/ssh/" + pattern
+                    for found in sorted(root.glob(pattern)):
+                        read(str(found.relative_to(root)), conditional, depth + 1)
+            elif key in OWNER_SSH:
+                if conditional:
+                    raise ValueError(f"sshd sets {key} under Match; it must hold for every login")
+                effective.setdefault(key, value.strip('"'))
+
+    read("etc/ssh/sshd_config", False, 0)
+    if (
+        effective.get("authorizedkeysfile") != OWNER_SSH["authorizedkeysfile"]
+        or effective.get("trustedusercakeys", "").lower() != OWNER_SSH["trustedusercakeys"]
+    ):
         raise ValueError("sshd must accept only the owner's keys, and no user CA, before sealing")
 
 
@@ -180,7 +216,7 @@ def seal(root):
     if not checked("usr/local/lib/cindy-cloud/region").is_file():
         raise ValueError("Region reader missing")
     _verify_host_baseline(root, checked)
-    _verify_owner_ssh(checked)
+    _verify_owner_ssh(root, checked)
     owner = checked("home/ubuntu")
     for name in (
         ".local/share/keyrings",
