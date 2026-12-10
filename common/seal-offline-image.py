@@ -198,10 +198,14 @@ def _verify_host_baseline(root, checked):
         after_rules = checked(f"etc/ufw/{name}")
         text = after_rules.read_text() if after_rules.is_file() else ""
         lines = [line.strip() for line in text.splitlines()]
+        declared = f":{forward_chain} - [0:0]"
+        jump = f"-A DOCKER-USER -j {forward_chain}"
         if (
-            f"-A DOCKER-USER -j {forward_chain}" not in lines
+            declared not in lines
+            or jump not in lines
             or "-A DOCKER-USER -j DROP" not in lines
-            or lines.index(f"-A DOCKER-USER -j {forward_chain}") > lines.index("-A DOCKER-USER -j DROP")
+            or lines.index(declared) > lines.index(jump)
+            or lines.index(jump) > lines.index("-A DOCKER-USER -j DROP")
         ):
             raise ValueError(f"ufw DOCKER-USER deny policy missing in etc/ufw/{name} before sealing")
 

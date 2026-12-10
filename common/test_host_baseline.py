@@ -91,9 +91,14 @@ class HostBaselineTest(unittest.TestCase):
                 self.assertIn(f"# stock {filename}", content)
                 self.assertIn(":DOCKER-USER - [0:0]", content)
                 self.assertIn("-F DOCKER-USER", content)
+                self.assertIn(f":{forward_chain} - [0:0]", content)
+                self.assertLess(
+                    content.index(f":{forward_chain} - [0:0]"),
+                    content.index(f"-A DOCKER-USER -j {forward_chain}"),
+                    "ufw lists after*.rules before it creates its user chains, so the jump needs a declaration",
+                )
                 self.assertIn(f"-A DOCKER-USER -j {forward_chain}", content)
                 self.assertIn("-A DOCKER-USER -j DROP", content)
-                self.assertNotIn(f":{forward_chain}", content)
                 self.assertEqual(after_path.stat().st_mode & 0o777, 0o640)
 
     def test_desktop_and_host_recipes_install_ufw_and_call_baseline(self):

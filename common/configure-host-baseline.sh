@@ -36,6 +36,7 @@ install_docker_ufw_rules() {
     cat >> "$tmp_file" <<EOF
 # BEGIN CINDY DOCKER UFW RULES
 *filter
+:${forward_chain} - [0:0]
 :DOCKER-USER - [0:0]
 -F DOCKER-USER
 -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN

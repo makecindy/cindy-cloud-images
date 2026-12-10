@@ -102,6 +102,7 @@ def ufw_after_rules(forward_chain):
     return "\n".join([
         "# BEGIN CINDY DOCKER UFW RULES",
         "*filter",
+        f":{forward_chain} - [0:0]",
         ":DOCKER-USER - [0:0]",
         "-F DOCKER-USER",
         "-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
@@ -362,6 +363,12 @@ class SealImageTest(unittest.TestCase):
             ("ufw missing IPv4 SSH", "etc/ufw/user.rules", ufw_rules("ufw", ssh=False), "TCP 22"),
             ("ufw missing IPv6 SSH", "etc/ufw/user6.rules", ufw_rules("ufw6", ssh=False), "TCP 22"),
             ("ufw missing IPv4 DOCKER-USER", "etc/ufw/after.rules", "# empty\n", "DOCKER-USER"),
+            (
+                "ufw undeclared IPv4 forward chain",
+                "etc/ufw/after.rules",
+                ufw_after_rules("ufw-user-forward").replace(":ufw-user-forward - [0:0]\n", ""),
+                "DOCKER-USER",
+            ),
             ("ufw missing IPv6 DOCKER-USER", "etc/ufw/after6.rules", "# empty\n", "DOCKER-USER"),
             ("docker non-loopback bind", "etc/docker/daemon.json", '{"ip": "0.0.0.0"}\n', "127.0.0.1"),
             ("docker invalid json", "etc/docker/daemon.json", "{not-json\n", "not valid JSON"),
