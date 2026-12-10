@@ -211,6 +211,16 @@ class DesktopImageRecipeTest(unittest.TestCase):
         for tool in ("libarchive-tools", "desktop-file-utils", "apparmor"):
             self.assertIn(tool, shared_packages)
 
+    def test_ssh_accepts_only_the_owners_keys(self):
+        drop_in = INSTALLER[INSTALLER.index("cat >/etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf <<'SSH'\n"):]
+        drop_in = drop_in[:drop_in.index("\nSSH\n")].splitlines()[1:]
+        for line in (
+            "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys",
+            "AuthorizedKeysCommand none",
+            "TrustedUserCAKeys none",
+        ):
+            self.assertIn(line, drop_in)
+
     def test_the_user_installs_may_use_the_electron_sandbox(self):
         self.assertIn(
             "profile cindy-cloud-desktop $home/.local/opt/cindy-{cn,global}/releases/*/Cindy flags=(unconfined) {\n"

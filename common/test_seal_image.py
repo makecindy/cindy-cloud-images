@@ -20,6 +20,11 @@ spec.loader.exec_module(removal)
 
 HOST_DIGESTS = {"cn": "c" * 64, "global": "9" * 64}
 RELEASE = "0.1.146-" + "a" * 64
+OWNER_SSH = (
+    "AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\nAuthorizedKeysCommand none\n"
+    "TrustedUserCAKeys none\nPermitRootLogin no\nPasswordAuthentication no\n"
+    "KbdInteractiveAuthentication no\nExposeAuthInfo yes\n"
+)
 
 
 def write(root, name, data="fixture"):
@@ -99,6 +104,7 @@ def write_valid_baseline(root):
     write("etc/default/ufw", 'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n')
     write("etc/ufw/user.rules", ufw_rules("ufw"))
     write("etc/ufw/user6.rules", ufw_rules("ufw6"))
+    write("etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf", OWNER_SSH)
     wants = root / "etc/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
     link = wants / "ufw.service"
@@ -352,3 +358,36 @@ class SealImageTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, filename):
                         module.seal(root)
                     self.assertTrue(host_key.exists())
+
+    def test_refuses_image_that_would_accept_more_than_the_owners_keys(self):
+        conf = "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
+        cases = {
+            "a cloud's user CA": OWNER_SSH.replace("TrustedUserCAKeys none\n", ""),
+            "the default key list": OWNER_SSH.replace("AuthorizedKeysFile .ssh/cindy-owner-authorized-keys\n", ""),
+            "a commented-out CA line": OWNER_SSH.replace("TrustedUserCAKeys none", "# TrustedUserCAKeys none"),
+        }
+        for label, content in cases.items():
+            for prepare in (prepare_host, prepare_desktop):
+                with self.subTest(label=label, runtime=prepare.__name__), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp).resolve()
+                    write = write_valid_baseline(root)
+                    prepare(root)
+                    write("etc/machine-id")
+                    host_key = write("etc/ssh/ssh_host_ed25519_key")
+                    write(conf, content)
+                    with self.assertRaisesRegex(ValueError, "only the owner's keys"):
+                        module.seal(root)
+                    self.assertTrue(host_key.exists())
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write = write_valid_baseline(root)
+            prepare_host(root)
+            write("etc/machine-id")
+            (root / conf).unlink()
+            with self.assertRaisesRegex(ValueError, "only the owner's keys"):
+                module.seal(root)
+            outside = write("etc/ssh/elsewhere.conf", OWNER_SSH)
+            (root / conf).symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "Unexpected image link"):
+                module.seal(root)
