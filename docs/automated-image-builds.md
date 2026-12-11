@@ -1,0 +1,239 @@
+# 自动化镜像构建工作流（运维配置指南）
+
+本仓库提供完整的定时与按需自动化制镜能力，自动从官方发布地址拉取最新的国内版（`cn`）与国际版（`global`）桌面包和 Host 包，在腾讯云 Lighthouse 与 AWS Lightsail 上完成制作、自封存并产出私有镜像/快照：
+
+- **GitHub Actions 工作流**：[`.github/workflows/build-images.yml`](../.github/workflows/build-images.yml)（每日 `02:00 UTC` / 北京时间 `10:00` 定时检查，支持手动触发、`dry_run` 与 `force` 重建）
+- **编排入口**：[`automation/build_images.py`](../automation/build_images.py)（既可由 GitHub Actions 调用，也可由运维机 `systemd timer` / `cron` 直接定时运行）
+- **机内制备脚本**：[`automation/prepare_builder.py`](../automation/prepare_builder.py)（在干净 Ubuntu 24.04 制镜机内执行，下载校验双区官方包并布置 `common/seal-on-next-boot.py`）
+
+## 架构与安全边界
+
+```mermaid
+flowchart LR
+  cdn["官方发布地址<br>hotfix.cindy.com.cn<br>hotfix.cindy.app"] --> runner["运维运行机 / Self-Hosted Runner<br>持有云 API 密钥，运行 automation/build_images.py"]
+  runner -->|"ResetInstance + TAT RunCommand<br>+ RebootInstances + CreateBlueprint"| tencent["腾讯云 Lighthouse 制镜机<br>构建 → 下次开机自封存关机 → 打镜像"]
+  runner -->|"临时实例 + 一次性 SSH 密钥<br>+ RebootInstance + CreateInstanceSnapshot"| aws["AWS Lightsail 临时制镜机<br>构建 → 下次开机自封存关机 → 打快照 → 自动销毁"]
+```
+
+- **密钥只放在运维运行机，绝不进入仓库或目标镜像**：被制镜的 Ubuntu 机器每次都会重置为干净系统并在封存后关机，云 API 密钥只配置在运行工作流的运维控机（Self-Hosted Runner 或独立调度机）上。
+- **公开仓库安全防护**：`.github/workflows/build-images.yml` 只允许 `schedule` 与 `workflow_dispatch` 触发，**不监听 `pull_request`**，配合仓库的 `main-pr-first` 保护规则，确保外部 PR 代码不会被 self-hosted runner 执行。
+- **幂等跳过**：脚本把 `(runtime, arch, cn 版本与摘要, global 版本与摘要)` 计算为 8 位指纹（`fp`）并编入镜像/快照名称（如 `cindy-host-cn-global-0.1.160-261211-a1b2c3d4`，长度严格 `<= 60` 字符，同时满足腾讯云、Lightsail 和交付服务的命名解析规则）。当新加坡构建区已存在相同指纹的可用镜像/快照时自动跳过；如需拉取 Ubuntu/Chrome 更新或配方改动后重打，触发时勾选 `force`（或加 `--force`）。
+- **默认停在验收之前**：默认只在构建区（新加坡）产出镜像/快照并输出构建报告，不自动跨区复制、不自动改交付 IAM、不自动在 Platform 切换线上镜像。
+
+---
+
+## 运维需要配置的密钥与变量
+
+运行机默认自动加载 `/etc/cindy-image-builder/credentials.env`（也可通过环境变量、`CINDY_BUILDER_ENV_FILE`、`--env-file`、本机 `~/.aws/credentials` / IAM 角色或 macOS 钥匙串提供）。
+
+> 权限要求：`/etc/cindy-image-builder/credentials.env` 必须设为 `chmod 600`，属主为运行 runner 或定时任务的专用系统用户，禁止提交到任何 Git 仓库。
+
+### 1. 腾讯云 Lighthouse 所需密钥与参数
+
+| 变量名 | 必填 | 说明 |
+| --- | --- | --- |
+| `TENCENTCLOUD_SECRET_ID` | 是（启用腾讯云时） | 腾讯云制镜子用户 `cindy-image-builder` 的 API SecretId（macOS 维护机也可继续从钥匙串 `cindy-tencent-image-builder` 读取） |
+| `TENCENTCLOUD_SECRET_KEY` | 是（启用腾讯云时） | 对应的 API SecretKey |
+| `TENCENTCLOUD_TOKEN` | 否 | 仅使用临时 STS 凭据时填写 |
+| `TENCENT_BUILDER_INSTANCE_ID` | 是（启用腾讯云时） | 专用制镜机实例 ID（如 `lhins-xxxxxxxx`）。脚本会校验并拒绝操作任何带 `DesktopEntitlement` / `CindyOrder` 标签或用户主机命名的实例 |
+| `TENCENT_BUILDER_REGION` | 否 | 构建区，默认 `ap-singapore` |
+| `TENCENT_BASE_BLUEPRINT_ID` | 否 | 重装用的干净 Ubuntu 24.04 系统镜像 ID；留空时自动从 `PURE_OS` 列表中匹配 Ubuntu 24.04 |
+| `TENCENT_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区同步目标地域（如 `ap-tokyo,ap-hongkong`）；默认留空不自动复制 |
+
+**腾讯云 CAM 子用户最小权限（策略 `CindyImageBuilder`）**：
+- 实例（限定仅允许操作上述制镜机实例）：`lighthouse:DescribeInstances`、`lighthouse:ResetInstance`、`lighthouse:RebootInstances`
+- 镜像：`lighthouse:DescribeBlueprints`、`lighthouse:CreateBlueprint`（如需自动跨区复制则增加 `lighthouse:SyncBlueprint`）
+- 自动化助手 TAT（限定仅允许操作上述制镜机实例）：`tat:RunCommand`、`tat:DescribeInvocationTasks`
+- 禁止授予购买/销毁实例、操作其他实例或修改用户主机的权限。
+
+### 2. AWS Lightsail 所需密钥与参数
+
+AWS 凭据支持三种配置方式（按以下优先级生效）：
+1. **推荐（本机已安装 AWS CLI）**：运行机在 AWS 上绑定 IAM Role，或执行 `aws configure` 写入 `~/.aws/credentials`（可配合 `AWS_PROFILE`）。
+2. **环境变量 / `credentials.env`**：未配置 AWS CLI Profile 时，直接读取下表环境变量（即使未安装 AWS CLI，脚本也会用内置 SigV4 直接调用 Lightsail API）。
+
+| 变量名 | 必填 | 说明 |
+| --- | --- | --- |
+| `AWS_ACCESS_KEY_ID` | 视认证方式而定 | 专用 IAM 用户 `CindyImageBuilder` 的 Access Key ID（使用 IAM Role 或 `~/.aws/credentials` 时无需设置） |
+| `AWS_SECRET_ACCESS_KEY` | 视认证方式而定 | 对应的 Secret Access Key |
+| `AWS_SESSION_TOKEN` | 否 | 仅使用临时 STS 凭据时填写 |
+| `AWS_PROFILE` | 否 | 使用 `~/.aws/credentials` 多 profile 时指定 |
+| `AWS_BUILDER_REGION` | 否 | 构建区，默认 `ap-southeast-1` |
+| `AWS_BUILDER_AZ` | 否 | 可用区，默认 `<AWS_BUILDER_REGION>a`（如 `ap-southeast-1a`） |
+| `AWS_HOST_BUNDLE_ID` | 否 | Host 制镜机最小套餐，默认 `small_3_0`（2 GB / 60 GB SSD） |
+| `AWS_DESKTOP_BUNDLE_ID` | 否 | 桌面制镜机最小套餐，默认 `medium_3_0`（4 GB / 80 GB SSD） |
+| `AWS_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区复制目标地域；默认留空不自动复制 |
+
+**AWS IAM 最小权限策略参考**（仅允许创建/操作带 `Project=CindyImageBuilder` 标签的临时制镜机，显式拒绝接触任何用户云主机）：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadLightsailSnapshotsAndInstances",
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:GetInstance",
+        "lightsail:GetInstanceState",
+        "lightsail:GetInstanceSnapshot",
+        "lightsail:GetInstanceSnapshots"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ManageEphemeralBuilderKeyPairs",
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:ImportKeyPair",
+        "lightsail:DeleteKeyPair"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CreateTaggedBuilderInstance",
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:CreateInstances",
+        "lightsail:TagResource"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "CindyImageBuilder"
+        }
+      }
+    },
+    {
+      "Sid": "OperateAndSnapshotTaggedBuilderInstance",
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:RebootInstance",
+        "lightsail:DeleteInstance",
+        "lightsail:CreateInstanceSnapshot"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "CindyImageBuilder"
+        }
+      }
+    },
+    {
+      "Sid": "CopyBuilderSnapshots",
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:CopySnapshot"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyEntitledUserInstances",
+      "Effect": "Deny",
+      "Action": "lightsail:*",
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:ResourceTag/DesktopEntitlement": "false"
+        }
+      }
+    }
+  ]
+}
+```
+
+### 3. 运行机配置文件示例
+
+在运维运行机创建 `/etc/cindy-image-builder/credentials.env`（仅填需要启用的云）：
+
+```sh
+sudo install -d -m 700 -o cindy-builder -g cindy-builder /etc/cindy-image-builder
+sudo install -m 600 -o cindy-builder -g cindy-builder /dev/null /etc/cindy-image-builder/credentials.env
+```
+
+写入内容模板（替换占位符为实际值）：
+
+```dotenv
+# 腾讯云 Lighthouse（如启用 tencent）
+TENCENTCLOUD_SECRET_ID=REPLACE_WITH_SECRET_ID
+TENCENTCLOUD_SECRET_KEY=REPLACE_WITH_SECRET_KEY
+TENCENT_BUILDER_INSTANCE_ID=lhins-xxxxxxxx
+TENCENT_BUILDER_REGION=ap-singapore
+
+# AWS Lightsail（如未使用 IAM Role 或 ~/.aws/credentials）
+AWS_ACCESS_KEY_ID=REPLACE_WITH_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=REPLACE_WITH_SECRET_ACCESS_KEY
+AWS_BUILDER_REGION=ap-southeast-1
+```
+
+运行机前置软件：Python 3.9+；启用 AWS 构建时还需本机有 OpenSSH 客户端（`ssh`、`ssh-keygen`，用于向临时制镜机推送当前检出的配方并读取日志），以及可选的 AWS CLI v2。
+
+---
+
+## 接入方式
+
+### 方式一：GitHub Actions Self-Hosted Runner（推荐）
+
+1. 在上述已配置好密钥的运维运行机上，按 GitHub 仓库 `Settings -> Actions -> Runners -> New self-hosted runner` 安装 runner，并添加自定义标签 `cindy-image-builder`（以 `cindy-builder` 用户作为 systemd 服务常驻）。
+2. 如需修改 runner 标签或非敏感构建地域，可在仓库 `Settings -> Secrets and variables -> Actions -> Variables` 中按需设置（均非必填）：
+   - `IMAGE_BUILDER_RUNNER`：JSON 数组，默认 `["self-hosted", "cindy-image-builder"]`
+   - `TENCENT_BUILDER_REGION`、`AWS_BUILDER_REGION`、`AWS_BUILDER_AZ`
+   - `TENCENT_COPY_REGIONS`、`AWS_COPY_REGIONS`
+3. 首次验证：打开 `Actions -> Build Cloud Images -> Run workflow`，选择 `dry_run: true` 运行一次，确认 Step Summary 正确列出最新双区版本、云端现有镜像检测结果且无鉴权错误。
+4. 之后每天北京时间 10:00 会自动检查官方发布地址：有新版本即自动打镜像/快照，无变化则跳过并输出摘要报告（附 30 天保留的 JSON/Markdown 构建报告 Artifact）。
+
+### 方式二：运维机 `systemd timer` / `cron` 直接调度
+
+如果不想接入 GitHub Actions Runner，可以直接在运维机检出本仓库并用 `systemd timer` 定时执行：
+
+```sh
+# 仅检查官方双区最新清单（不访问任何云 API）
+python3 automation/build_images.py --check-only
+
+# 试跑（检查清单 + 云端现有镜像，不重置/创建任何实例）
+python3 automation/build_images.py --provider both --runtime both --dry-run
+
+# 实际构建（自动加载 /etc/cindy-image-builder/credentials.env）
+python3 automation/build_images.py --provider both --runtime both \
+  --summary-json /var/log/cindy-image-builder/latest.json \
+  --summary-markdown /var/log/cindy-image-builder/latest.md
+```
+
+示例 `systemd` 单元（`/etc/systemd/system/cindy-image-builder.service` 与 `.timer`）：
+
+```ini
+[Unit]
+Description=Build updated Cindy cloud images from official releases
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=cindy-builder
+WorkingDirectory=/opt/cindy-cloud-images
+ExecStartPre=/usr/bin/git pull --ff-only origin main
+ExecStart=/usr/bin/python3 /opt/cindy-cloud-images/automation/build_images.py --provider both --runtime both --summary-json /var/log/cindy-image-builder/latest.json --summary-markdown /var/log/cindy-image-builder/latest.md
+```
+
+```ini
+[Unit]
+Description=Daily Cindy cloud image build check
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+---
+
+## 构建完成后的验收与发布
+
+工作流产出新镜像/快照后，按以下顺序完成上线：
+
+1. **双区验收**：用新镜像/快照开一次性测试机，分别验证 `cn` 与 `global` 两个区域，完成 [Cindy 交付验收清单](cindy-readiness.md)。
+2. **跨区复制**：核对腾讯云各地区 5 个免费镜像配额后复制（`SyncBlueprint`），或用 AWS Lightsail `CopySnapshot` 复制到目标开放地区。
+3. **更新授权与登记**：
+   - AWS Lightsail 须先将每个地区快照的 ARN 加入交付身份的 `CreateFromApprovedCindyImage` 白名单，再到 Platform「云主机镜像」登记启用。
+   - 保留上一版镜像/快照供新订单回滚；不再使用的旧快照及时清理（详见[制镜机维护](builder-maintenance.md)）。

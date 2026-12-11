@@ -12,6 +12,7 @@ test:
 	python3 -B -m unittest discover -s desktop -p 'test_*.py' -v
 	python3 -B -m unittest discover -s host -p 'test_*.py' -v
 	python3 -B -m unittest discover -s common -p 'test_*.py' -v
+	python3 -B -m unittest discover -s automation -p 'test_*.py' -v
 	python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
 
 install-dco-hook:

@@ -188,11 +188,12 @@ Early in that boot, after the random seed is refreshed and before cloud-init, ne
 ## Repository layout
 
 ```text
-desktop/   Desktop image: installer, first-boot activation and update, XFCE appearance
-host/      Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
-common/    Shared by both images: offline sealing (or sealing in the builder's next boot), the SSH access gate, the region reader and the unused region's removal
-scripts/   Local contributor helpers (DCO hook installer and commit checker)
-docs/      Readiness checklist and builder maintenance
+desktop/    Desktop image: installer, first-boot activation and update, XFCE appearance
+host/       Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
+common/     Shared by both images: offline sealing (or sealing in the builder's next boot), the SSH access gate, the region reader and the unused region's removal
+automation/ Automated image builds: official dual-region manifest resolver/verifier, on-builder prepare script, and Tencent Lighthouse / AWS Lightsail orchestrators
+scripts/    Local contributor helpers (DCO hook installer and commit checker)
+docs/       Readiness checklist, builder maintenance and automated image build ops guide
 ```
 
 Each directory keeps its tests beside the code they cover.
@@ -204,6 +205,7 @@ Run `make test` with Bash, Make, Python 3.9+ and Node.js 20+ on a development ma
 ## Documentation
 
 - [Cindy readiness checklist](docs/cindy-readiness.md) (Chinese): what each image prepares, who grants which permission, and the first-boot acceptance steps.
+- [Automated image builds](docs/automated-image-builds.md) (Chinese): scheduled GitHub Actions workflow (`.github/workflows/build-images.yml`), required builder-machine credentials/IAM permissions, and ops setup.
 - [Builder maintenance](docs/builder-maintenance.md) (Chinese): the shared image builder, its identity, renewal checks and regional publication.
 - [Desktop appearance](desktop/appearance/README.md): the wallpaper, theme and panel defaults.
 - [Contributing](CONTRIBUTING.md): what belongs here, how to check a change, and how to sign commits (DCO).
