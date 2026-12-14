@@ -47,6 +47,10 @@ class ReleaseManifestError(ValueError):
     """Raised when an official release manifest or downloaded artifact fails validation."""
 
 
+class _IncompleteDownloadError(OSError):
+    """Raised when an HTTP artifact stream ends before its expected byte length."""
+
+
 @dataclass(frozen=True)
 class DesktopRelease:
     region: str
@@ -435,10 +439,16 @@ def download_verified(
         try:
             digest = hashlib.sha256()
             total = 0
+            content_length = None
             with os.fdopen(fd, "wb") as out, http_opener.open(req, timeout=timeout) as response:
                 status = getattr(response, "status", 200)
                 if status != 200:
                     raise ReleaseManifestError(f"HTTP {status} downloading {url}")
+                headers = getattr(response, "headers", None)
+                if headers is not None:
+                    raw_length = headers.get("Content-Length")
+                    if raw_length is not None and str(raw_length).strip().isdigit():
+                        content_length = int(str(raw_length).strip())
                 while chunk := response.read(1024 * 1024):
                     total += len(chunk)
                     if total > MAX_ARTIFACT_BYTES:
@@ -449,7 +459,15 @@ def download_verified(
                         )
                     digest.update(chunk)
                     out.write(chunk)
+            if content_length is not None and total < content_length:
+                raise _IncompleteDownloadError(
+                    f"Download truncated for {url}: got {total} of {content_length} bytes"
+                )
             if expected_size is not None and total != expected_size:
+                if content_length is None and total < expected_size:
+                    raise _IncompleteDownloadError(
+                        f"Downloaded artifact size mismatch for {url}: got {total}, expected {expected_size}"
+                    )
                 raise ReleaseManifestError(
                     f"Downloaded artifact size mismatch for {url}: got {total}, expected {expected_size}"
                 )
@@ -463,6 +481,11 @@ def download_verified(
         except ReleaseManifestError:
             tmp_path.unlink(missing_ok=True)
             raise
+        except _IncompleteDownloadError as err:
+            tmp_path.unlink(missing_ok=True)
+            if attempt >= max_attempts:
+                raise ReleaseManifestError(str(err)) from err
+            sleep(retry_delay * attempt)
         except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError):
             tmp_path.unlink(missing_ok=True)
             if attempt >= max_attempts:

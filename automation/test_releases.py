@@ -40,9 +40,10 @@ def _host_manifest(version, edition, archive_sha, inv_sha, size=1024, arch="x64"
 
 
 class _FakeResponse:
-    def __init__(self, data, status=200):
+    def __init__(self, data, status=200, headers=None):
         self._buf = io.BytesIO(data)
         self.status = status
+        self.headers = headers or {}
 
     def read(self, n=-1):
         return self._buf.read(n)
@@ -232,6 +233,42 @@ class ReleasesTest(unittest.TestCase):
                     sleep=sleeps.append,
                 )
             self.assertEqual(sleeps, [1, 2])
+
+            # Truncated Content-Length response retries and succeeds on next attempt.
+            class _TruncatedThenOkOpener:
+                def __init__(self):
+                    self.calls = 0
+
+                def open(self, req, timeout=None):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return _FakeResponse(
+                            payload[:5],
+                            status=200,
+                            headers={"Content-Length": str(len(payload))},
+                        )
+                    return _FakeResponse(
+                        payload,
+                        status=200,
+                        headers={"Content-Length": str(len(payload))},
+                    )
+
+            trunc_sleeps = []
+            trunc_opener = _TruncatedThenOkOpener()
+            trunc_out = Path(tmp) / "trunc.bin"
+            releases.download_verified(
+                "https://hotfix.cindy.app/cindy/trunc.bin",
+                trunc_out,
+                expected_sha,
+                expected_size=len(payload),
+                opener=trunc_opener,
+                max_attempts=2,
+                retry_delay=1,
+                sleep=trunc_sleeps.append,
+            )
+            self.assertEqual(trunc_out.read_bytes(), payload)
+            self.assertEqual(trunc_opener.calls, 2)
+            self.assertEqual(trunc_sleeps, [1])
 
     def test_extract_host_archive_verifies_inventory_and_rejects_unsafe_members(self):
         with tempfile.TemporaryDirectory() as tmp:
