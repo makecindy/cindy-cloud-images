@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+import json
 import sys
 import tempfile
 import unittest
@@ -95,6 +96,7 @@ class PrepareBuilderTest(unittest.TestCase):
                 should_reboot=False,
                 run=fake_run,
                 downloader=fake_download,
+                snapd_forget=lambda: False,
             )
 
         self.assertEqual(len(downloads), 2)
@@ -139,6 +141,7 @@ class PrepareBuilderTest(unittest.TestCase):
                 extractor=fake_extract,
                 sizer=lambda archive: 1,
                 disk_usage=_plenty,
+                snapd_forget=lambda: False,
             )
             self.assertFalse(mount.exists())
 
@@ -212,6 +215,34 @@ class PrepareBuilderTest(unittest.TestCase):
             prepare_builder.prepare_host(pair, stage, disk_usage=disk_usage_with(9 * gib), **common)
             self.assertEqual(len(extracted), 2)
             self.assertEqual(asked[-1], stage)
+
+    def test_forget_snap_device_registration_clears_device_and_rejects_users(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state.json"
+            keys = root / "private-keys-v1"
+            keys.mkdir()
+
+            # No device registration or keys -> no-op.
+            self.assertFalse(prepare_builder.forget_snap_device_registration(state, keys))
+
+            # Device serial present -> posts forget action.
+            state.write_text(json.dumps({"data": {"auth": {"device": {"serial": "abc"}, "users": []}}}))
+            calls = []
+
+            def fake_post(path, payload):
+                calls.append((path, payload))
+                return {"status-code": 200}
+
+            self.assertTrue(
+                prepare_builder.forget_snap_device_registration(state, keys, post_json=fake_post)
+            )
+            self.assertEqual(calls, [("/v2/model/serial", {"action": "forget", "no-registration-until-reboot": True})])
+
+            # Logged-in snap user -> refused.
+            state.write_text(json.dumps({"data": {"auth": {"users": [{"id": 1}], "device": {}}}}))
+            with self.assertRaises(RuntimeError):
+                prepare_builder.forget_snap_device_registration(state, keys, post_json=fake_post)
 
 
 if __name__ == "__main__":
