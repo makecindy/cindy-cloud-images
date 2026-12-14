@@ -98,6 +98,25 @@ def ufw_rules(prefix, *extra_rules, ssh=True):
     ])
 
 
+def ufw_after_rules(forward_chain):
+    return "\n".join([
+        "# BEGIN CINDY DOCKER UFW RULES",
+        "*filter",
+        f":{forward_chain} - [0:0]",
+        ":DOCKER-USER - [0:0]",
+        "-F DOCKER-USER",
+        "-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+        "-A DOCKER-USER -i lo -j RETURN",
+        "-A DOCKER-USER -i docker0 -j RETURN",
+        "-A DOCKER-USER -i br-+ -j RETURN",
+        f"-A DOCKER-USER -j {forward_chain}",
+        "-A DOCKER-USER -j DROP",
+        "COMMIT",
+        "# END CINDY DOCKER UFW RULES",
+        "",
+    ])
+
+
 def write_valid_baseline(root):
     def write(name, data="fixture"):
         path = root / name
@@ -110,6 +129,9 @@ def write_valid_baseline(root):
     write("etc/default/ufw", 'IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n')
     write("etc/ufw/user.rules", ufw_rules("ufw"))
     write("etc/ufw/user6.rules", ufw_rules("ufw6"))
+    write("etc/ufw/after.rules", ufw_after_rules("ufw-user-forward"))
+    write("etc/ufw/after6.rules", ufw_after_rules("ufw6-user-forward"))
+    write("etc/docker/daemon.json", '{"ip": "127.0.0.1"}\n')
     write("etc/ssh/sshd_config", SSHD_CONFIG)
     write("etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf", OWNER_SSH)
     write("etc/ssh/sshd_config.d/60-cloudimg-settings.conf", "PasswordAuthentication no\n")
@@ -141,6 +163,8 @@ class SealImageTest(unittest.TestCase):
                 ".config/CindyDev/auto-update-settings.json",
                 ".config/google-chrome/Default/History",
                 ".cache/google-chrome/Default/Cache_Data/index",
+                ".docker/config.json",
+                ".config/gh/hosts.yml",
                 ".pki/nssdb/cert9.db",
                 ".mozilla/firefox/profiles.ini",
                 "snap/firefox/common/.mozilla/firefox/profiles.ini",
@@ -153,6 +177,17 @@ class SealImageTest(unittest.TestCase):
                 browser_state.unlink()
                 parent = browser_state.parent
                 while parent != root / "home/ubuntu" and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
+            # Installed for root as well: docker login and gh auth login leave credentials there.
+            for name in ("root/.docker/config.json", "root/.config/gh/hosts.yml"):
+                root_state = write(name)
+                with self.assertRaisesRegex(ValueError, "Root credentials"):
+                    module.seal(root)
+                self.assertTrue(root_state.exists() and host_key.exists())
+                root_state.unlink()
+                parent = root_state.parent
+                while parent != root / "root" and not any(parent.iterdir()):
                     parent.rmdir()
                     parent = parent.parent
             snap_state = write("var/lib/snapd/state.json", '{"data":{"auth":{"device":{"key-id":"builder"}}}}')
@@ -195,14 +230,24 @@ class SealImageTest(unittest.TestCase):
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
             ufw_backup = write("etc/ufw/user.rules.20261202_010000")
+            docker_engine_id = write("var/lib/docker/engine-id", "builder-engine-id\n")
+            docker_key = write("etc/docker/key.json", '{"kty":"EC"}')
             selected = write("var/lib/cindy-cloud-desktop/region.selected", "cn\n")
             removed = write("var/lib/cindy-cloud/unselected-removed", "cn\n")
             write("etc/machine-id")
             module.seal(root)
             self.assertEqual((root / "etc/machine-id").read_text(), "uninitialized\n")
-            self.assertFalse(host_key.exists() or cloud.exists() or first_boot_update.exists() or selected.exists())
+            self.assertFalse(
+                host_key.exists()
+                or cloud.exists()
+                or first_boot_update.exists()
+                or selected.exists()
+                or docker_engine_id.exists()
+                or docker_key.exists()
+            )
             self.assertFalse(removed.exists(), "Each clone removes its unused release after its own sign-in")
             self.assertFalse(ufw_backup.exists())
+            self.assertTrue((root / "etc/ufw/user.rules").is_file())
 
     def test_host_image_selects_between_both_regions(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -317,6 +362,16 @@ class SealImageTest(unittest.TestCase):
             ),
             ("ufw missing IPv4 SSH", "etc/ufw/user.rules", ufw_rules("ufw", ssh=False), "TCP 22"),
             ("ufw missing IPv6 SSH", "etc/ufw/user6.rules", ufw_rules("ufw6", ssh=False), "TCP 22"),
+            ("ufw missing IPv4 DOCKER-USER", "etc/ufw/after.rules", "# empty\n", "DOCKER-USER"),
+            (
+                "ufw undeclared IPv4 forward chain",
+                "etc/ufw/after.rules",
+                ufw_after_rules("ufw-user-forward").replace(":ufw-user-forward - [0:0]\n", ""),
+                "DOCKER-USER",
+            ),
+            ("ufw missing IPv6 DOCKER-USER", "etc/ufw/after6.rules", "# empty\n", "DOCKER-USER"),
+            ("docker non-loopback bind", "etc/docker/daemon.json", '{"ip": "0.0.0.0"}\n', "127.0.0.1"),
+            ("docker invalid json", "etc/docker/daemon.json", "{not-json\n", "not valid JSON"),
         ]
         for label, rel, content, pattern in cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:

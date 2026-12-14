@@ -74,6 +74,7 @@ apt-get install -y --no-install-recommends \
   language-pack-es language-pack-gnome-es \
   language-pack-pt language-pack-gnome-pt \
   git rsync ripgrep unzip zip ufw
+bash "$desktop_dir/../common/install-dev-tools.sh"
 locale-gen en_US.UTF-8 zh_CN.UTF-8 zh_TW.UTF-8 ja_JP.UTF-8 ko_KR.UTF-8 \
   de_DE.UTF-8 fr_FR.UTF-8 es_ES.UTF-8 pt_BR.UTF-8 pt_PT.UTF-8
 if $prepare_only; then
@@ -230,13 +231,18 @@ cat >/usr/local/lib/cindy-cloud-desktop/session <<'SESSION'
 #!/bin/bash
 set -euo pipefail
 umask 077
+if [[ -r /etc/profile.d/cindy-user-tools.sh ]]; then
+  # shellcheck source=/dev/null
+  . /etc/profile.d/cindy-user-tools.sh
+fi
 export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE DESKTOP_SESSION=xfce
 # Enable GTK's AT-SPI bridge inside this authenticated desktop session.
 export GTK_A11Y=atspi
 unset NO_AT_BRIDGE
-# D-Bus-activated desktop apps need the display, Xauthority, locale and timezone.
-dbus-update-activation-environment --systemd DISPLAY XAUTHORITY \
-  XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION GTK_A11Y LANG LANGUAGE TZ
+# D-Bus-activated desktop apps need the display, Xauthority, locale, timezone, and user tool paths.
+dbus_vars=(DISPLAY XAUTHORITY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION GTK_A11Y LANG LANGUAGE TZ PATH)
+[[ -n ${NPM_CONFIG_PREFIX:-} ]] && dbus_vars+=(NPM_CONFIG_PREFIX)
+dbus-update-activation-environment --systemd "${dbus_vars[@]}"
 state="$HOME/.local/state/cindy-cloud-desktop"
 mkdir -p "$state"
 # Generated separately on every machine. Store beside the desktop user's private state.

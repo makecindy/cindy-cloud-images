@@ -36,7 +36,7 @@ running, so its owner can hand it work from their own Cindy account right away.
 | **Starts by itself** | XFCE starts Cindy at boot | A systemd user service enrolls the machine, then starts Cindy Host |
 | **A computer Cindy can operate** | Its own X11 session with XTest input, clipboard tools, AT-SPI and a user D-Bus | Terminal and background tasks |
 | **Browser** | Chrome Stable handles web links, Firefox is available | Installed by the task that needs one |
-| **Files and development** | Thunar, Mousepad, a PDF viewer, an archive manager, Git, ripgrep, rsync, curl and jq | A Node runtime ships with the Host release |
+| **Files and development** | Thunar, Mousepad, a PDF viewer, an archive manager, Git, ripgrep, rsync, curl, jq, build-essential, Python 3/venv/pip, Node.js LTS (with corepack), uv, mise, GitHub CLI (`gh`), and Docker Engine + Compose/Buildx | Shared developer tools and Docker Engine (`common/install-dev-tools.sh`), plus the Host release's Node runtime |
 | **Language and display** | Ten interface languages, CJK and emoji fonts, 1600 × 1000 or 1920 × 1080 | The Ubuntu base environment |
 | **Region** | One image serves CN and international machines; the provisioned region's Cindy starts, and the other region's release is deleted after the first sign-in | The same |
 | **Cindy updates** | The newest official Cindy on first boot, then updates install while idle | The release baked into the image |
