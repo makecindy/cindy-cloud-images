@@ -127,7 +127,21 @@ class TencentLighthouseTest(unittest.TestCase):
         self.assertEqual(result["status"], "skipped")
         self.assertEqual(result["blueprint_id"], "lhbp-current")
         self.assertIn("free quota is 5", result["quota_warning"])
+        self.assertEqual(result["unchecked_copy_regions"], [])
         self.assertEqual(api.calls, [])
+
+        logs = []
+        result = tl.build_tencent_image(
+            pair,
+            instance_id="lhins-builder01",
+            copy_regions=["ap-tokyo", "ap-singapore", "ap-tokyo", "ap-hongkong"],
+            client=api,
+            log=logs.append,
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["unchecked_copy_regions"], ["ap-tokyo", "ap-hongkong"])
+        self.assertEqual(api.calls, [])
+        self.assertIn("ap-tokyo, ap-hongkong", logs[0])
 
     def test_dry_run_does_not_mutate_cloud(self):
         pair = _host_pair()

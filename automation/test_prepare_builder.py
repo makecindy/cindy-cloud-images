@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -54,6 +55,10 @@ def _host_pair():
         manifest_url="https://hotfix.cindy.app/cindy/manifest-host-linux-x64.json",
     )
     return releases.ReleasePair("host", "x64", cn, gl, releases.compute_fingerprint("host", "x64", cn, gl))
+
+
+def _plenty(path):
+    return SimpleNamespace(free=1 << 50)
 
 
 class PrepareBuilderTest(unittest.TestCase):
@@ -132,6 +137,8 @@ class PrepareBuilderTest(unittest.TestCase):
                 run=fake_run_ok,
                 downloader=fake_download,
                 extractor=fake_extract,
+                sizer=lambda archive: 1,
+                disk_usage=_plenty,
             )
             self.assertFalse(mount.exists())
 
@@ -160,8 +167,51 @@ class PrepareBuilderTest(unittest.TestCase):
                     run=fake_run_fail,
                     downloader=fake_download,
                     extractor=fake_extract,
+                    sizer=lambda archive: 1,
+                    disk_usage=_plenty,
                 )
         self.assertEqual([c[0] for c in fail_cmds], ["sh", "mount", sys.executable, "umount"])
+
+    def test_prepare_host_refuses_to_unpack_without_room_for_both_releases_and_their_copies(self):
+        pair = _host_pair()
+        gib = 1024 ** 3
+        extracted = []
+        asked = []
+
+        def fake_download(url, dest, sha, expected_size=None):
+            Path(dest).write_bytes(b"tar")
+            return Path(dest)
+
+        def fake_extract(archive, dest, inv_sha):
+            extracted.append(archive)
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            return Path(dest)
+
+        def disk_usage_with(free):
+            def disk_usage(path):
+                asked.append(Path(path))
+                return SimpleNamespace(free=free)
+            return disk_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            common = dict(
+                repo_root=Path("/repo"),
+                bind_mount=Path(tmp) / "mnt",
+                run=lambda cmd, check=False, **kwargs: None,
+                downloader=fake_download,
+                extractor=fake_extract,
+                sizer=lambda archive: 2 * gib,
+                install_root=Path(tmp),
+            )
+            with self.assertRaises(releases.ReleaseManifestError) as ctx:
+                prepare_builder.prepare_host(pair, stage, disk_usage=disk_usage_with(9 * gib - 1), **common)
+            self.assertIn(str(9 * gib), str(ctx.exception))
+            self.assertEqual(extracted, [])
+
+            prepare_builder.prepare_host(pair, stage, disk_usage=disk_usage_with(9 * gib), **common)
+            self.assertEqual(len(extracted), 2)
+            self.assertEqual(asked[-1], stage)
 
 
 if __name__ == "__main__":

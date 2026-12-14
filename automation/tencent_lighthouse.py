@@ -433,6 +433,13 @@ def build_tencent_image(
     if not force:
         for bp in normal_private:
             if name_matches_release(bp.get("BlueprintName", ""), pair):
+                unchecked = [r for r in dict.fromkeys(copy_regions) if r and r != region]
+                if unchecked:
+                    log(
+                        f"[tencent/{pair.runtime}] {bp.get('BlueprintName')} is already built; not syncing it again "
+                        f"to {', '.join(unchecked)}. Lighthouse does not report which regions an image was synced "
+                        "to, so check those regions and sync by hand if a copy is missing."
+                    )
                 return {
                     "provider": "tencent-lighthouse",
                     "region": region,
@@ -446,6 +453,7 @@ def build_tencent_image(
                     "image_name": bp.get("BlueprintName"),
                     "private_blueprint_count": len(normal_private),
                     "quota_warning": quota_warning,
+                    "unchecked_copy_regions": unchecked,
                 }
 
     image_name = format_image_name(pair, build_date=build_date, existing_names=existing_names)

@@ -26,12 +26,16 @@ from automation.releases import (  # noqa: E402
     RUNTIMES,
     ReleasePair,
     download_verified,
+    ensure_free_space,
     extract_host_archive,
     fetch_release_pair,
+    host_archive_unpacked_size,
 )
 
 DEFAULT_WORK_DIR = Path("/tmp/cindy-release-stage")
 HOST_BIND_MOUNT = Path("/run/cindy-host-build-root")
+HOST_INSTALL_ROOT = Path("/")
+HOST_FREE_SPACE_MARGIN = 1024 * 1024 * 1024
 
 
 def detect_arch(run=subprocess.run):
@@ -117,6 +121,9 @@ def prepare_host(
     run=subprocess.run,
     downloader=download_verified,
     extractor=extract_host_archive,
+    sizer=host_archive_unpacked_size,
+    disk_usage=shutil.disk_usage,
+    install_root=HOST_INSTALL_ROOT,
 ):
     stage = Path(work_dir)
     stage.mkdir(parents=True, exist_ok=True)
@@ -128,6 +135,14 @@ def prepare_host(
     gl_archive = stage / f"cindy-host-global-{pair.global_.version}-{pair.arch}.tar.gz"
     downloader(pair.cn.url, cn_archive, pair.cn.archive_sha256, expected_size=pair.cn.archive_size)
     downloader(pair.global_.url, gl_archive, pair.global_.archive_sha256, expected_size=pair.global_.archive_size)
+
+    # Both releases are unpacked here and then copied into the image while the archives are still kept.
+    unpacked = sizer(cn_archive) + sizer(gl_archive)
+    if os.stat(stage).st_dev == os.stat(install_root).st_dev:
+        ensure_free_space(stage, 2 * unpacked + HOST_FREE_SPACE_MARGIN, disk_usage=disk_usage)
+    else:
+        ensure_free_space(stage, unpacked + HOST_FREE_SPACE_MARGIN, disk_usage=disk_usage)
+        ensure_free_space(install_root, unpacked + HOST_FREE_SPACE_MARGIN, disk_usage=disk_usage)
 
     cn_dir = extractor(cn_archive, stage / "unpacked-cn", pair.cn.inventory_sha256)
     gl_dir = extractor(gl_archive, stage / "unpacked-global", pair.global_.inventory_sha256)
@@ -186,6 +201,8 @@ def run_prepare(
     run=subprocess.run,
     downloader=download_verified,
     extractor=extract_host_archive,
+    sizer=host_archive_unpacked_size,
+    disk_usage=shutil.disk_usage,
 ):
     stage = Path(work_dir)
     if stage.exists():
@@ -203,6 +220,8 @@ def run_prepare(
             run=run,
             downloader=downloader,
             extractor=extractor,
+            sizer=sizer,
+            disk_usage=disk_usage,
         )
     else:
         raise ValueError(f"Unsupported runtime: {pair.runtime}")

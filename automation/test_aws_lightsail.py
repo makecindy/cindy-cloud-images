@@ -1,6 +1,8 @@
+import base64
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -27,6 +29,16 @@ def _desktop_pair():
         manifest_url="https://hotfix.cindy.app/cindy/manifest-linux-x64.json",
     )
     return releases.ReleasePair("desktop", "x64", cn, gl, releases.compute_fingerprint("desktop", "x64", cn, gl))
+
+
+def _host_key(algorithm="ssh-ed25519", key_bytes=b"k" * 32):
+    name = algorithm.encode("ascii")
+    blob = len(name).to_bytes(4, "big") + name + len(key_bytes).to_bytes(4, "big") + key_bytes
+    return {"algorithm": algorithm, "publicKey": base64.b64encode(blob).decode("ascii")}
+
+
+def _not_found():
+    return al.LightsailApiError("NotFoundException", "The InstanceSnapshot does not exist.")
 
 
 class _Clock:
@@ -101,6 +113,130 @@ class AwsLightsailTest(unittest.TestCase):
         self.assertEqual(res["snapshot_name"], existing)
         self.assertEqual(api.calls, [])
 
+    def test_up_to_date_snapshot_still_completes_missing_copies(self):
+        pair = _desktop_pair()
+        clock = _Clock()
+        existing = releases.format_image_name(pair, build_date="261211")
+        snaps = [
+            {
+                "name": existing,
+                "arn": f"arn:aws:lightsail:ap-southeast-1:123456789012:InstanceSnapshot/{existing}",
+                "state": "available",
+                "fromBlueprintId": "ubuntu_24_04",
+                "isFromAutoSnapshot": False,
+                "location": {"regionName": "ap-southeast-1"},
+            }
+        ]
+        regional = {"ap-northeast-1": "available", "eu-west-2": "pending"}
+
+        def handler(region, action, params):
+            if action == "GetInstanceSnapshot":
+                self.assertEqual(params["instanceSnapshotName"], existing)
+                if region not in regional:
+                    raise _not_found()
+                state = regional[region]
+                if state == "pending":
+                    regional[region] = "available"
+                return {
+                    "instanceSnapshot": {
+                        "name": existing,
+                        "state": state,
+                        "arn": f"arn:aws:lightsail:{region}:123456789012:InstanceSnapshot/{region}-copy",
+                    }
+                }
+            if action == "CopySnapshot":
+                self.assertEqual(
+                    params,
+                    {"sourceRegion": "ap-southeast-1", "sourceSnapshotName": existing, "targetSnapshotName": existing},
+                )
+                regional[region] = "pending"
+                return {}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        targets = ["ap-northeast-1", "eu-west-2", "us-east-1", "ap-southeast-1", "us-east-1"]
+        api = _FakeLightsailClient(handler, snapshots=snaps)
+        planned = al.build_aws_lightsail_image(pair, copy_regions=targets, dry_run=True, client=api, log=lambda *_: None)
+        self.assertEqual(planned["status"], "skipped")
+        self.assertEqual(planned["missing_copy_regions"], ["us-east-1"])
+        self.assertEqual([c["region"] for c in planned["copied_snapshots"]], ["ap-northeast-1", "eu-west-2"])
+        self.assertNotIn("CopySnapshot", [a for _, a, _ in api.calls])
+
+        res = al.build_aws_lightsail_image(
+            pair,
+            copy_regions=targets,
+            client=api,
+            poll_interval=1,
+            sleep=clock.sleep,
+            monotonic=clock.now,
+            log=lambda *_: None,
+        )
+        self.assertEqual(res["status"], "skipped")
+        self.assertEqual(res["missing_copy_regions"], [])
+        self.assertEqual(
+            [(c["region"], c["snapshot_arn"].rsplit("/", 1)[-1]) for c in res["copied_snapshots"]],
+            [("ap-northeast-1", "ap-northeast-1-copy"), ("eu-west-2", "eu-west-2-copy"), ("us-east-1", "us-east-1-copy")],
+        )
+        self.assertEqual([(r, a) for r, a, _ in api.calls if a == "CopySnapshot"], [("us-east-1", "CopySnapshot")])
+
+        regional["us-east-1"] = "error"
+        with self.assertRaises(RuntimeError) as ctx:
+            al.build_aws_lightsail_image(pair, copy_regions=["us-east-1"], client=api, log=lambda *_: None)
+        self.assertIn("error state", str(ctx.exception))
+
+    def test_host_keys_come_from_lightsail_and_are_pinned(self):
+        clock = _Clock()
+        answers = [
+            {"accessDetails": {"hostKeys": []}},
+            {
+                "accessDetails": {
+                    "privateKey": "NOT-USED",
+                    "hostKeys": [
+                        {"algorithm": "ssh-ed25519", "publicKey": "not base64!"},
+                        {"algorithm": "ssh-rsa", "publicKey": _host_key()["publicKey"]},
+                        _host_key(),
+                        {**_host_key("ecdsa-sha2-nistp256"), "publicKey": "ecdsa-sha2-nistp256 " + _host_key("ecdsa-sha2-nistp256")["publicKey"]},
+                    ],
+                }
+            },
+        ]
+        calls = []
+
+        def handler(region, action, params):
+            calls.append((action, params))
+            return answers.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            known_hosts = Path(tmp) / "known_hosts"
+            count = al._pin_builder_host_keys(
+                _FakeLightsailClient(handler), "cindy-builder-desktop-1", "203.0.113.10", known_hosts,
+                poll_interval=5, sleep=clock.sleep, monotonic=clock.now,
+            )
+            lines = known_hosts.read_text().splitlines()
+            self.assertEqual(oct(known_hosts.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(count, 2)
+        self.assertEqual(
+            lines,
+            [
+                f"203.0.113.10 ssh-ed25519 {_host_key()['publicKey']}",
+                f"203.0.113.10 ecdsa-sha2-nistp256 {_host_key('ecdsa-sha2-nistp256')['publicKey']}",
+            ],
+        )
+        self.assertEqual(calls[0], ("GetInstanceAccessDetails", {"instanceName": "cindy-builder-desktop-1", "protocol": "ssh"}))
+        self.assertNotIn("NOT-USED", "\n".join(lines))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(TimeoutError):
+                al._pin_builder_host_keys(
+                    _FakeLightsailClient(lambda r, a, p: {"accessDetails": {"hostKeys": []}}),
+                    "cindy-builder-desktop-1", "203.0.113.10", Path(tmp) / "known_hosts",
+                    timeout_seconds=30, poll_interval=10, sleep=clock.sleep, monotonic=clock.now,
+                )
+
+        args = al._ssh_base_args("/k", "203.0.113.10", "/tmp/kh")
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertIn("UserKnownHostsFile=/tmp/kh", args)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", args)
+
     def test_dry_run_selects_minimum_bundle_without_creating_instance(self):
         pair = _desktop_pair()
         api = _FakeLightsailClient(lambda r, a, p: {})
@@ -125,6 +261,8 @@ class AwsLightsailTest(unittest.TestCase):
                 return {}
             if action == "GetInstance":
                 return {"instance": {"state": {"name": "running"}, "publicIpAddress": "203.0.113.10"}}
+            if action == "GetInstanceAccessDetails":
+                return {"accessDetails": {"hostKeys": [_host_key()]}}
             if action == "RebootInstance":
                 state["rebooted"] = True
                 return {}
@@ -134,6 +272,8 @@ class AwsLightsailTest(unittest.TestCase):
                 return {}
             if action == "GetInstanceSnapshot":
                 name = params["instanceSnapshotName"]
+                if region != "ap-southeast-1" and region not in state.get("copied", set()):
+                    raise _not_found()
                 return {
                     "instanceSnapshot": {
                         "name": name,
@@ -143,6 +283,7 @@ class AwsLightsailTest(unittest.TestCase):
                     }
                 }
             if action == "CopySnapshot":
+                state.setdefault("copied", set()).add(region)
                 return {}
             if action in ("DeleteInstance", "DeleteKeyPair"):
                 return {}
@@ -155,6 +296,12 @@ class AwsLightsailTest(unittest.TestCase):
                 Path(f"{key_path}.pub").write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ test@builder\n")
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             if cmd[0] == "ssh":
+                option = next(a for a in cmd if a.startswith("UserKnownHostsFile="))
+                known_hosts = Path(option.split("=", 1)[1])
+                self.assertIn("StrictHostKeyChecking=yes", cmd)
+                self.assertEqual(
+                    known_hosts.read_text().split(), ["203.0.113.10", "ssh-ed25519", _host_key()["publicKey"]]
+                )
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             raise AssertionError(f"Unexpected subprocess: {cmd}")
 
@@ -175,6 +322,8 @@ class AwsLightsailTest(unittest.TestCase):
         self.assertEqual(len(res["copied_snapshots"]), 1)
         self.assertEqual(res["copied_snapshots"][0]["region"], "ap-northeast-1")
         actions = [a for _, a, _ in api.calls]
+        self.assertIn(("ap-northeast-1", "CopySnapshot"), [(r, a) for r, a, _ in api.calls])
+        self.assertLess(actions.index("GetInstanceAccessDetails"), actions.index("RebootInstance"))
         self.assertIn("DeleteInstance", actions)
         self.assertIn("DeleteKeyPair", actions)
 
@@ -189,6 +338,8 @@ class AwsLightsailTest(unittest.TestCase):
                 return {"instance": {"state": {"name": "running"}, "publicIpAddress": "203.0.113.10"}}
             if action == "GetInstanceState":
                 return {"state": {"name": "running"}}
+            if action == "GetInstanceAccessDetails":
+                return {"accessDetails": {"hostKeys": [_host_key()]}}
             raise AssertionError(f"Unexpected action: {action}")
 
         def fake_run(cmd, **kwargs):

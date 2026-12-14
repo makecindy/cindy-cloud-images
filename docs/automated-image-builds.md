@@ -38,7 +38,7 @@ flowchart LR
 | `TENCENT_BUILDER_INSTANCE_ID` | 是（启用腾讯云时） | 专用制镜机实例 ID（如 `lhins-xxxxxxxx`）。脚本会校验并拒绝操作任何带 `DesktopEntitlement` / `CindyOrder` 标签或用户主机命名的实例 |
 | `TENCENT_BUILDER_REGION` | 否 | 构建区，默认 `ap-singapore` |
 | `TENCENT_BASE_BLUEPRINT_ID` | 否 | 重装用的干净 Ubuntu 24.04 系统镜像 ID；留空时自动从 `PURE_OS` 列表中匹配 Ubuntu 24.04 |
-| `TENCENT_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区同步目标地域（如 `ap-tokyo,ap-hongkong`）；默认留空不自动复制 |
+| `TENCENT_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区同步目标地域（如 `ap-tokyo,ap-hongkong`）；默认留空不自动复制。只在新打镜像时同步；镜像已是最新时不会补同步（轻量不返回镜像同步去过哪些地区），构建报告会列出这些地区，需人工核对 |
 
 **腾讯云 CAM 子用户最小权限（策略 `CindyImageBuilder`）**：
 - 实例（限定仅允许操作上述制镜机实例）：`lighthouse:DescribeInstances`、`lighthouse:ResetInstance`、`lighthouse:RebootInstances`
@@ -62,9 +62,13 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
 | `AWS_BUILDER_AZ` | 否 | 可用区，默认 `<AWS_BUILDER_REGION>a`（如 `ap-southeast-1a`） |
 | `AWS_HOST_BUNDLE_ID` | 否 | Host 制镜机最小套餐，默认 `small_3_0`（2 GB / 60 GB SSD） |
 | `AWS_DESKTOP_BUNDLE_ID` | 否 | 桌面制镜机最小套餐，默认 `medium_3_0`（4 GB / 80 GB SSD） |
-| `AWS_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区复制目标地域；默认留空不自动复制 |
+| `AWS_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区复制目标地域；默认留空不自动复制。设置后，即使新加坡快照已是最新，每次运行也会补齐缺失地区的复制 |
 
 **AWS IAM 最小权限策略参考**（仅允许创建/操作带 `Project=CindyImageBuilder` 标签的临时制镜机，显式拒绝接触任何用户云主机）：
+
+- 制镜身份不能直接给已有资源打标签：`TagResource` 只在 Lightsail 代为给新建实例打标签时放行（`aws:CalledViaLast`），否则给任意实例补上 `Project=CindyImageBuilder` 就能重启、删除或给它打快照。
+- `GetInstanceAccessDetails` 用来从 Lightsail 读取临时制镜机的 SSH 主机公钥，脚本只连接公钥对得上的机器；同一个返回里的临时登录凭据不使用、不落盘。
+- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，并新增 `TagBuilderOnCreation` 与 `GetInstanceAccessDetails`。
 
 ```json
 {
@@ -93,14 +97,29 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
     {
       "Sid": "CreateTaggedBuilderInstance",
       "Effect": "Allow",
-      "Action": [
-        "lightsail:CreateInstances",
-        "lightsail:TagResource"
-      ],
+      "Action": "lightsail:CreateInstances",
       "Resource": "*",
       "Condition": {
         "StringEquals": {
           "aws:RequestTag/Project": "CindyImageBuilder"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["Project", "CindyBuilderRuntime"]
+        }
+      }
+    },
+    {
+      "Sid": "TagBuilderOnCreation",
+      "Effect": "Allow",
+      "Action": "lightsail:TagResource",
+      "Resource": "arn:aws:lightsail:*:<账号ID>:Instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "CindyImageBuilder",
+          "aws:CalledViaLast": "lightsail.amazonaws.com"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["Project", "CindyBuilderRuntime"]
         }
       }
     },
@@ -108,6 +127,7 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
       "Sid": "OperateAndSnapshotTaggedBuilderInstance",
       "Effect": "Allow",
       "Action": [
+        "lightsail:GetInstanceAccessDetails",
         "lightsail:RebootInstance",
         "lightsail:DeleteInstance",
         "lightsail:CreateInstanceSnapshot"

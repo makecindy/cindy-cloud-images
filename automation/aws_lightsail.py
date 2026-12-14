@@ -4,11 +4,13 @@
 Launches a temporary Ubuntu 24.04 Lightsail instance in the minimum supported bundle
 (small_3_0 for Host, medium_3_0 for Desktop) tagged Project=CindyImageBuilder, streams
 the checked-out recipe repository and locked cn+global release manifest over an ephemeral
-SSH keypair, prepares the image and arms common/seal-on-next-boot.py, reboots until the
-builder seals and powers off, snapshots the stopped instance, and deletes the temporary
-builder and keypair.
+SSH keypair (checking the builder's host keys as Lightsail recorded them), prepares the
+image and arms common/seal-on-next-boot.py, reboots until the builder seals and powers off,
+snapshots the stopped instance, and deletes the temporary builder and keypair.
 """
 
+import base64
+import binascii
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -46,6 +48,7 @@ DEFAULT_BUNDLES = {
 DEFAULT_REGION = "ap-southeast-1"
 LIGHTSAIL_TARGET_PREFIX = "Lightsail_20161128."
 EXCLUDED_TAR_PARTS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache"}
+HOST_KEY_ALGORITHM_RE = re.compile(r"[a-z0-9][a-z0-9@.-]*")
 
 
 class LightsailApiError(RuntimeError):
@@ -246,7 +249,7 @@ def create_repo_tarball_bytes(repo_root=REPO_ROOT):
     return buf.getvalue()
 
 
-def _ssh_base_args(key_path, host, connect_timeout=15):
+def _ssh_base_args(key_path, host, known_hosts, connect_timeout=15):
     return [
         "ssh",
         "-i",
@@ -256,13 +259,69 @@ def _ssh_base_args(key_path, host, connect_timeout=15):
         "-o",
         "IdentitiesOnly=yes",
         "-o",
-        "StrictHostKeyChecking=no",
+        "StrictHostKeyChecking=yes",
         "-o",
-        "UserKnownHostsFile=/dev/null",
+        f"UserKnownHostsFile={known_hosts}",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
         "-o",
         f"ConnectTimeout={connect_timeout}",
         f"ubuntu@{host}",
     ]
+
+
+def _known_host_line(host, host_key):
+    algorithm = (host_key.get("algorithm") or "").strip()
+    fields = (host_key.get("publicKey") or "").split()
+    if not HOST_KEY_ALGORITHM_RE.fullmatch(algorithm) or not fields:
+        return None
+    blob = fields[1] if len(fields) > 1 and fields[0] == algorithm else fields[0]
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(raw) < 4:
+        return None
+    name_len = int.from_bytes(raw[:4], "big")
+    if raw[4 : 4 + name_len] != algorithm.encode("ascii"):
+        return None
+    return f"{host} {algorithm} {blob}"
+
+
+def _pin_builder_host_keys(
+    api,
+    instance_name,
+    host,
+    known_hosts,
+    timeout_seconds=300,
+    poll_interval=5,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+):
+    """Write the builder's SSH host keys, as recorded by Lightsail, to a private known_hosts file."""
+    deadline = monotonic() + timeout_seconds
+    while True:
+        details = (
+            api.call("GetInstanceAccessDetails", {"instanceName": instance_name, "protocol": "ssh"}).get(
+                "accessDetails"
+            )
+            or {}
+        )
+        lines = [
+            line
+            for line in (_known_host_line(host, key) for key in details.get("hostKeys") or [])
+            if line
+        ]
+        if lines:
+            path = Path(known_hosts)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.chmod(path, 0o600)
+            return len(lines)
+        if monotonic() >= deadline:
+            raise TimeoutError(
+                f"Lightsail reported no usable SSH host keys for {instance_name} within {timeout_seconds}s"
+            )
+        sleep(poll_interval)
 
 
 def _generate_ephemeral_rsa_keypair(temp_dir, run=subprocess.run):
@@ -289,11 +348,11 @@ def _generate_ephemeral_rsa_keypair(temp_dir, run=subprocess.run):
     return key_path, pub_text
 
 
-def _wait_for_ssh(key_path, ip, timeout_seconds=300, poll_interval=5, run=subprocess.run, sleep=time.sleep, monotonic=time.monotonic):
+def _wait_for_ssh(key_path, ip, known_hosts, timeout_seconds=300, poll_interval=5, run=subprocess.run, sleep=time.sleep, monotonic=time.monotonic):
     deadline = monotonic() + timeout_seconds
     while True:
         res = run(
-            [*_ssh_base_args(key_path, ip, connect_timeout=10), "true"],
+            [*_ssh_base_args(key_path, ip, known_hosts, connect_timeout=10), "true"],
             capture_output=True,
             text=True,
         )
@@ -304,14 +363,14 @@ def _wait_for_ssh(key_path, ip, timeout_seconds=300, poll_interval=5, run=subpro
         sleep(poll_interval)
 
 
-def _upload_and_prepare_via_ssh(key_path, ip, pair, repo_root=REPO_ROOT, run=subprocess.run):
+def _upload_and_prepare_via_ssh(key_path, ip, known_hosts, pair, repo_root=REPO_ROOT, run=subprocess.run):
     tar_bytes = create_repo_tarball_bytes(repo_root)
     lock_bytes = (json.dumps(pair.to_dict(), indent=2) + "\n").encode("utf-8")
 
     # 1. Stream repository tarball into /tmp/cindy-build/repo
     run(
         [
-            *_ssh_base_args(key_path, ip),
+            *_ssh_base_args(key_path, ip, known_hosts),
             "rm -rf /tmp/cindy-build && mkdir -p /tmp/cindy-build/repo /tmp/cindy-build/stage && "
             "tar -xzf - -C /tmp/cindy-build/repo",
         ],
@@ -321,7 +380,7 @@ def _upload_and_prepare_via_ssh(key_path, ip, pair, repo_root=REPO_ROOT, run=sub
     # 2. Write locked release manifest
     run(
         [
-            *_ssh_base_args(key_path, ip),
+            *_ssh_base_args(key_path, ip, known_hosts),
             "cat > /tmp/cindy-build/lock.json",
         ],
         input=lock_bytes,
@@ -337,7 +396,7 @@ def _upload_and_prepare_via_ssh(key_path, ip, pair, repo_root=REPO_ROOT, run=sub
         "--arm-seal "
         "--remove /tmp/cindy-build"
     )
-    run([*_ssh_base_args(key_path, ip), prepare_cmd], check=True)
+    run([*_ssh_base_args(key_path, ip, known_hosts), prepare_cmd], check=True)
 
 
 def _wait_for_snapshot(api, snapshot_name, timeout_seconds=1800, poll_interval=15, sleep=time.sleep, monotonic=time.monotonic):
@@ -355,6 +414,72 @@ def _wait_for_snapshot(api, snapshot_name, timeout_seconds=1800, poll_interval=1
                 f"Timed out waiting for snapshot '{snapshot_name}' to become available (state={state})"
             )
         sleep(poll_interval)
+
+
+def _find_snapshot(api, snapshot_name):
+    try:
+        resp = api.call("GetInstanceSnapshot", {"instanceSnapshotName": snapshot_name})
+    except LightsailApiError as error:
+        if error.code.rsplit("#", 1)[-1] == "NotFoundException":
+            return None
+        raise
+    return resp.get("instanceSnapshot") or None
+
+
+def _ensure_snapshot_copies(
+    api,
+    region,
+    snapshot_name,
+    copy_regions,
+    runtime,
+    dry_run=False,
+    poll_interval=10,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+    log=print,
+):
+    """Copy the snapshot to every requested region that lacks it, and wait for each copy."""
+    copied = []
+    missing = []
+    for target_region in dict.fromkeys(copy_regions):
+        if not target_region or target_region == region:
+            continue
+        target_api = api.with_region(target_region)
+        existing = _find_snapshot(target_api, snapshot_name)
+        if existing and existing.get("state") == "error":
+            raise RuntimeError(
+                f"Lightsail snapshot '{snapshot_name}' in {target_region} is in error state; "
+                "delete it there before copying again"
+            )
+        if existing is None:
+            if dry_run:
+                missing.append(target_region)
+                continue
+            log(f"[aws/{runtime}] Copying snapshot '{snapshot_name}' to {target_region}...")
+            target_api.call(
+                "CopySnapshot",
+                {
+                    "sourceRegion": region,
+                    "sourceSnapshotName": snapshot_name,
+                    "targetSnapshotName": snapshot_name,
+                },
+            )
+        elif dry_run or existing.get("state") == "available":
+            copied.append(
+                {"region": target_region, "snapshot_name": snapshot_name, "snapshot_arn": existing.get("arn")}
+            )
+            continue
+        copied_snap = _wait_for_snapshot(
+            target_api, snapshot_name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
+        )
+        copied.append(
+            {
+                "region": target_region,
+                "snapshot_name": copied_snap.get("name", snapshot_name),
+                "snapshot_arn": copied_snap.get("arn"),
+            }
+        )
+    return copied, missing
 
 
 def build_aws_lightsail_image(
@@ -399,6 +524,18 @@ def build_aws_lightsail_image(
                 and not snap.get("fromAttachedDisks")
                 and name_matches_release(snap.get("name", ""), pair)
             ):
+                copied, missing = _ensure_snapshot_copies(
+                    api,
+                    region,
+                    snap.get("name"),
+                    copy_regions,
+                    pair.runtime,
+                    dry_run=dry_run,
+                    poll_interval=poll_interval,
+                    sleep=sleep,
+                    monotonic=monotonic,
+                    log=log,
+                )
                 return {
                     "provider": "aws-lightsail",
                     "region": region,
@@ -410,6 +547,8 @@ def build_aws_lightsail_image(
                     "global_version": pair.global_.version,
                     "snapshot_name": snap.get("name"),
                     "snapshot_arn": snap.get("arn"),
+                    "copied_snapshots": copied,
+                    "missing_copy_regions": missing,
                 }
 
     snapshot_name = format_image_name(pair, build_date=build_date, existing_names=existing_names)
@@ -436,6 +575,7 @@ def build_aws_lightsail_image(
 
     with tempfile.TemporaryDirectory(prefix="cindy-aws-builder-") as tmp_dir:
         os.chmod(tmp_dir, 0o700)
+        known_hosts = Path(tmp_dir) / "known_hosts"
         try:
             key_path, pub_key = _generate_ephemeral_rsa_keypair(tmp_dir, run=run)
             log(f"[aws/{pair.runtime}] Importing ephemeral Lightsail keypair {key_pair_name}...")
@@ -479,11 +619,24 @@ def build_aws_lightsail_image(
                     )
                 sleep(poll_interval)
 
+            log(f"[aws/{pair.runtime}] Fetching SSH host keys of {instance_name} from Lightsail...")
+            _pin_builder_host_keys(
+                api,
+                instance_name,
+                public_ip,
+                known_hosts,
+                poll_interval=poll_interval,
+                sleep=sleep,
+                monotonic=monotonic,
+            )
+
             log(f"[aws/{pair.runtime}] Waiting for SSH on {public_ip}...")
-            _wait_for_ssh(key_path, public_ip, poll_interval=poll_interval, run=run, sleep=sleep, monotonic=monotonic)
+            _wait_for_ssh(
+                key_path, public_ip, known_hosts, poll_interval=poll_interval, run=run, sleep=sleep, monotonic=monotonic
+            )
 
             log(f"[aws/{pair.runtime}] Streaming recipe and preparing {pair.runtime} image...")
-            _upload_and_prepare_via_ssh(key_path, public_ip, pair, repo_root=repo_root, run=run)
+            _upload_and_prepare_via_ssh(key_path, public_ip, known_hosts, pair, repo_root=repo_root, run=run)
 
             log(f"[aws/{pair.runtime}] Rebooting {instance_name} to trigger next-boot seal & poweroff...")
             api.call("RebootInstance", {"instanceName": instance_name})
@@ -505,7 +658,7 @@ def build_aws_lightsail_image(
                     checked_refusal = True
                     probe = run(
                         [
-                            *_ssh_base_args(key_path, public_ip, connect_timeout=10),
+                            *_ssh_base_args(key_path, public_ip, known_hosts, connect_timeout=10),
                             "if [ -f /var/lib/cindy-cloud-seal-refused ]; then cat /var/lib/cindy-cloud-seal-refused; exit 42; fi",
                         ],
                         capture_output=True,
@@ -531,30 +684,17 @@ def build_aws_lightsail_image(
                 api, snapshot_name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
             )
 
-            copied = []
-            for target_region in copy_regions:
-                if not target_region or target_region == region:
-                    continue
-                log(f"[aws/{pair.runtime}] Copying snapshot '{snapshot_name}' to {target_region}...")
-                target_api = api.with_region(target_region)
-                target_api.call(
-                    "CopySnapshot",
-                    {
-                        "sourceRegion": region,
-                        "sourceSnapshotName": snapshot_name,
-                        "targetSnapshotName": snapshot_name,
-                    },
-                )
-                copied_snap = _wait_for_snapshot(
-                    target_api, snapshot_name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
-                )
-                copied.append(
-                    {
-                        "region": target_region,
-                        "snapshot_name": copied_snap.get("name", snapshot_name),
-                        "snapshot_arn": copied_snap.get("arn"),
-                    }
-                )
+            copied, _ = _ensure_snapshot_copies(
+                api,
+                region,
+                snapshot_name,
+                copy_regions,
+                pair.runtime,
+                poll_interval=poll_interval,
+                sleep=sleep,
+                monotonic=monotonic,
+                log=log,
+            )
 
             succeeded = True
             return {

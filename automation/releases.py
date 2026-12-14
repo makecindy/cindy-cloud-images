@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tarfile
 import tempfile
 from urllib.parse import urljoin, urlparse
@@ -36,6 +37,7 @@ MAX_IMAGE_NAME_LEN = 60
 MAX_DESCRIPTION_LEN = 60
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+MAX_HOST_UNPACKED_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
 
 
 class ReleaseManifestError(ValueError):
@@ -447,7 +449,33 @@ def download_verified(url, destination, expected_sha256, expected_size=None, ope
     return dest
 
 
-def extract_host_archive(archive_path, extract_dir, expected_inventory_sha256):
+def host_archive_unpacked_size(archive_path, limit=MAX_HOST_UNPACKED_BYTES):
+    """Return how many bytes a Host archive's files take once unpacked, refusing archives over the limit."""
+    with tarfile.open(archive_path, "r:gz") as tar:
+        total = sum(member.size for member in tar.getmembers() if member.isfile())
+    if total > limit:
+        raise ReleaseManifestError(
+            f"Host archive unpacks to {total} bytes, over the {limit}-byte limit: {archive_path}"
+        )
+    return total
+
+
+def ensure_free_space(path, needed_bytes, disk_usage=shutil.disk_usage):
+    """Refuse to continue when the filesystem holding path has less than needed_bytes free."""
+    free = disk_usage(path).free
+    if free < needed_bytes:
+        raise ReleaseManifestError(
+            f"Not enough free disk space at {path}: need {needed_bytes} bytes, {free} available"
+        )
+
+
+def extract_host_archive(
+    archive_path,
+    extract_dir,
+    expected_inventory_sha256,
+    limit=MAX_HOST_UNPACKED_BYTES,
+    disk_usage=shutil.disk_usage,
+):
     """Safely unpack a verified Cindy Host .tar.gz archive and locate the release directory."""
     if not SHA256_RE.fullmatch(expected_inventory_sha256):
         raise ReleaseManifestError("Invalid expected inventory SHA-256")
@@ -468,6 +496,12 @@ def extract_host_archive(archive_path, extract_dir, expected_inventory_sha256):
             target = (dest / name).resolve()
             if target != root_real and not target.is_relative_to(root_real):
                 raise ReleaseManifestError(f"Archive entry escapes target directory: {name}")
+        unpacked = sum(member.size for member in members if member.isfile())
+        if unpacked > limit:
+            raise ReleaseManifestError(
+                f"Host archive unpacks to {unpacked} bytes, over the {limit}-byte limit: {archive_path}"
+            )
+        ensure_free_space(dest, unpacked, disk_usage=disk_usage)
         for member in members:
             target = dest / member.name
             if member.isdir():

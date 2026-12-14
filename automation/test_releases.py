@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from automation import releases
@@ -222,6 +223,41 @@ class ReleasesTest(unittest.TestCase):
                 tar.addfile(bad, io.BytesIO(b"nope"))
             with self.assertRaises(releases.ReleaseManifestError):
                 releases.extract_host_archive(trav_tar, tmp_path / "out4", inv_sha)
+
+    def test_host_archive_size_is_bounded_and_checked_against_free_space(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inv_bytes = json.dumps({"release.json": "a" * 64}).encode("utf-8")
+            inv_sha = hashlib.sha256(inv_bytes).hexdigest()
+            payload = b"\0" * 4096
+            archive = tmp_path / "host.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                for name, data in (("r/SHA256SUMS.json", inv_bytes), ("r/bin/cindy-host", payload)):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            unpacked = len(inv_bytes) + len(payload)
+            self.assertLess(archive.stat().st_size, unpacked)
+
+            self.assertEqual(releases.host_archive_unpacked_size(archive), unpacked)
+            with self.assertRaises(releases.ReleaseManifestError):
+                releases.host_archive_unpacked_size(archive, limit=unpacked - 1)
+            with self.assertRaises(releases.ReleaseManifestError):
+                releases.extract_host_archive(archive, tmp_path / "big", inv_sha, limit=unpacked - 1)
+            self.assertFalse((tmp_path / "big" / "r").exists())
+
+            def free(amount):
+                return lambda path: SimpleNamespace(free=amount)
+
+            with self.assertRaises(releases.ReleaseManifestError) as ctx:
+                releases.extract_host_archive(archive, tmp_path / "full", inv_sha, disk_usage=free(unpacked - 1))
+            self.assertIn("Not enough free disk space", str(ctx.exception))
+            self.assertFalse((tmp_path / "full" / "r").exists())
+
+            self.assertEqual(
+                releases.extract_host_archive(archive, tmp_path / "ok", inv_sha, disk_usage=free(unpacked)),
+                tmp_path / "ok" / "r",
+            )
 
 
 if __name__ == "__main__":

@@ -128,6 +128,10 @@ def render_markdown_summary(report):
                 notes.append(item["reason"])
             if item.get("quota_warning"):
                 notes.append(item["quota_warning"])
+            if item.get("missing_copy_regions"):
+                notes.append(f"copy missing in: {', '.join(item['missing_copy_regions'])}")
+            if item.get("unchecked_copy_regions"):
+                notes.append(f"copies not checked in: {', '.join(item['unchecked_copy_regions'])}")
             if item.get("error"):
                 notes.append(item["error"].splitlines()[0][:160])
             lines.append(
