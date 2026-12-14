@@ -64,11 +64,12 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
 | `AWS_DESKTOP_BUNDLE_ID` | 否 | 桌面制镜机最小套餐，默认 `medium_3_0`（4 GB / 80 GB SSD） |
 | `AWS_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区复制目标地域；默认留空不自动复制。设置后，即使新加坡快照已是最新，每次运行也会补齐缺失地区的复制 |
 
-**AWS IAM 最小权限策略参考**（仅允许创建/操作带 `Project=CindyImageBuilder` 标签的临时制镜机，显式拒绝接触任何用户云主机）：
+**AWS IAM 最小权限策略参考**（仅允许在指定构建区创建/操作带 `Project=CindyImageBuilder` 标签的临时制镜机，显式拒绝接触用户云主机）：
 
-- 制镜身份不能直接给已有资源打标签：`TagResource` 只在 Lightsail 代为给新建实例打标签时放行（`aws:CalledViaLast`），否则给任意实例补上 `Project=CindyImageBuilder` 就能重启、删除或给它打快照。
+- `TagResource` 限构建区（如 `ap-southeast-1`）内的 `Instance/*`，仅允许写入 `Project=CindyImageBuilder` 与 `["Project", "CindyBuilderRuntime"]` 标签键，并通过 `DenyTaggingExistingProjectInstances` 与 `DenyEntitledUserInstances` 显式拒绝改写任何已带 `Project` 或 `DesktopEntitlement` 标签的实例（IAM 用户直接调用 `lightsail:CreateInstances` 时 AWS 不会传递 `aws:CalledViaLast`，因此不能附加该条件）。
+- **账号隔离边界**：由于 AWS `lightsail:CreateInstances` 会在无 `aws:CalledViaLast` 的情况下校验 `lightsail:TagResource`，若同一 AWS 账号和构建区里存在**未打 `Project` / `DesktopEntitlement` 标签的其它 Lightsail 实例**，该制镜身份理论上仍能为其补打 `Project=CindyImageBuilder` 标签。生产环境建议将 `CindyImageBuilder` 放在**独立 AWS 账号**，或确保同一账号的构建区内不存在其它无关的未标记 Lightsail 实例。
 - `GetInstanceAccessDetails` 用来从 Lightsail 读取临时制镜机的 SSH 主机公钥，脚本只连接公钥对得上的机器；同一个返回里的临时登录凭据不使用、不落盘。
-- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，并新增 `TagBuilderOnCreation` 与 `GetInstanceAccessDetails`。
+- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，新增 `TagBuilderOnCreation`（不带 `aws:CalledViaLast`）与 `DenyTaggingExistingProjectInstances`，并在 `OperateAndSnapshotTaggedBuilderInstance` 中加上 `lightsail:GetInstanceAccessDetails`。
 
 ```json
 {
@@ -101,6 +102,7 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
       "Resource": "*",
       "Condition": {
         "StringEquals": {
+          "aws:RequestedRegion": "ap-southeast-1",
           "aws:RequestTag/Project": "CindyImageBuilder"
         },
         "ForAllValues:StringEquals": {
@@ -112,11 +114,10 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
       "Sid": "TagBuilderOnCreation",
       "Effect": "Allow",
       "Action": "lightsail:TagResource",
-      "Resource": "arn:aws:lightsail:*:<账号ID>:Instance/*",
+      "Resource": "arn:aws:lightsail:ap-southeast-1:<账号ID>:Instance/*",
       "Condition": {
         "StringEquals": {
-          "aws:RequestTag/Project": "CindyImageBuilder",
-          "aws:CalledViaLast": "lightsail.amazonaws.com"
+          "aws:RequestTag/Project": "CindyImageBuilder"
         },
         "ForAllValues:StringEquals": {
           "aws:TagKeys": ["Project", "CindyBuilderRuntime"]
@@ -132,7 +133,7 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
         "lightsail:DeleteInstance",
         "lightsail:CreateInstanceSnapshot"
       ],
-      "Resource": "*",
+      "Resource": "arn:aws:lightsail:ap-southeast-1:<账号ID>:Instance/*",
       "Condition": {
         "StringEquals": {
           "aws:ResourceTag/Project": "CindyImageBuilder"
@@ -146,6 +147,17 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
         "lightsail:CopySnapshot"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "DenyTaggingExistingProjectInstances",
+      "Effect": "Deny",
+      "Action": "lightsail:TagResource",
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:ResourceTag/Project": "false"
+        }
+      }
     },
     {
       "Sid": "DenyEntitledUserInstances",

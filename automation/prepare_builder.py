@@ -9,10 +9,12 @@ off cleanly for snapshotting.
 """
 
 from argparse import ArgumentParser
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -181,6 +183,62 @@ def prepare_host(
     return {"runtime": "host", "cn_dir": str(cn_dir), "global_dir": str(gl_dir)}
 
 
+class _UnixHttpConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = str(socket_path)
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def forget_snap_device_registration(
+    state_path=Path("/var/lib/snapd/state.json"),
+    keys_dir=Path("/var/lib/snapd/device/private-keys-v1"),
+    socket_path=Path("/run/snapd.socket"),
+    post_json=None,
+):
+    """Clear snapd device serial/keys before arming seal so cloned images re-register cleanly."""
+    state_file = Path(state_path)
+    device_keys = Path(keys_dir)
+    has_device = False
+    if state_file.is_file():
+        auth = json.loads(state_file.read_text(encoding="utf-8")).get("data", {}).get("auth", {})
+        if auth.get("users"):
+            raise RuntimeError("Snap account users are present in builder; remove them before sealing")
+        device = auth.get("device", {})
+        has_device = any(device.get(k) for k in ("key-id", "serial", "session-macaroon"))
+    has_keys = device_keys.is_dir() and any(device_keys.iterdir())
+    if not (has_device or has_keys):
+        return False
+
+    payload = {"action": "forget", "no-registration-until-reboot": True}
+    if post_json is None:
+        if not Path(socket_path).exists():
+            raise RuntimeError(f"Snap device registration exists but {socket_path} is unavailable")
+        conn = _UnixHttpConnection(socket_path, timeout=30)
+        try:
+            conn.request(
+                "POST",
+                "/v2/model/serial",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+    else:
+        body = post_json("/v2/model/serial", payload)
+
+    if body.get("status-code") != 200:
+        raise RuntimeError(f"Failed to forget snap device registration: {body}")
+    return True
+
+
 def arm_seal(removals, repo_root=REPO_ROOT, run=subprocess.run):
     cleaned = deduplicate_removals(removals)
     cmd = [sys.executable, str(Path(repo_root) / "common" / "seal-on-next-boot.py")]
@@ -203,6 +261,7 @@ def run_prepare(
     extractor=extract_host_archive,
     sizer=host_archive_unpacked_size,
     disk_usage=shutil.disk_usage,
+    snapd_forget=forget_snap_device_registration,
 ):
     stage = Path(work_dir)
     if stage.exists():
@@ -228,6 +287,7 @@ def run_prepare(
 
     armed_removals = []
     if should_arm_seal:
+        snapd_forget()
         armed_removals = arm_seal([stage, *extra_removals], repo_root=repo_root, run=run)
         if should_reboot:
             run(["systemctl", "reboot"], check=True)

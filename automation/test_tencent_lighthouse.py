@@ -153,6 +153,13 @@ class TencentLighthouseTest(unittest.TestCase):
         self.assertIn(pair.fingerprint, result["planned_image_name"])
         self.assertEqual(api.calls, [])
 
+    def test_remote_prepare_script_leaves_root_working_directory(self):
+        pair = _host_pair()
+        script = tl.build_remote_prepare_script(pair, "makecindy/cindy-cloud-images", "main")
+        lines = script.splitlines()
+        self.assertIn("cd /tmp", lines)
+        self.assertLess(lines.index("cd /tmp"), next(i for i, l in enumerate(lines) if "prepare_builder.py" in l))
+
     def test_full_build_lifecycle_with_tat_retry_and_sync(self):
         pair = _host_pair()
         clock = _Clock()

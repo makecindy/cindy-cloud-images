@@ -6,6 +6,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+import urllib.error
 
 from automation import releases
 
@@ -39,9 +40,10 @@ def _host_manifest(version, edition, archive_sha, inv_sha, size=1024, arch="x64"
 
 
 class _FakeResponse:
-    def __init__(self, data, status=200):
+    def __init__(self, data, status=200, headers=None):
         self._buf = io.BytesIO(data)
         self.status = status
+        self.headers = headers or {}
 
     def read(self, n=-1):
         return self._buf.read(n)
@@ -185,6 +187,88 @@ class ReleasesTest(unittest.TestCase):
                     expected_size=len(payload) + 1,
                     opener=_FakeOpener(payload),
                 )
+
+    def test_download_verified_retries_transient_errors_only(self):
+        payload = b"retry-cindy-artifact"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        class _FlakyOpener:
+            def __init__(self, failures_left, exc):
+                self.calls = 0
+                self._failures_left = failures_left
+                self._exc = exc
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                if self.calls <= self._failures_left:
+                    raise self._exc
+                return _FakeResponse(payload, status=200)
+
+        sleeps = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "ok.bin"
+            opener = _FlakyOpener(2, urllib.error.URLError("transient reset"))
+            releases.download_verified(
+                "https://hotfix.cindy.app/cindy/ok.bin",
+                out,
+                expected_sha,
+                expected_size=len(payload),
+                opener=opener,
+                max_attempts=3,
+                retry_delay=1,
+                sleep=sleeps.append,
+            )
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(opener.calls, 3)
+            self.assertEqual(sleeps, [1, 2])
+
+            bad_opener = _FakeOpener(payload, status=502)
+            with self.assertRaises(releases.ReleaseManifestError):
+                releases.download_verified(
+                    "https://hotfix.cindy.app/cindy/bad.bin",
+                    Path(tmp) / "bad.bin",
+                    expected_sha,
+                    opener=bad_opener,
+                    max_attempts=3,
+                    sleep=sleeps.append,
+                )
+            self.assertEqual(sleeps, [1, 2])
+
+            # Truncated Content-Length response retries and succeeds on next attempt.
+            class _TruncatedThenOkOpener:
+                def __init__(self):
+                    self.calls = 0
+
+                def open(self, req, timeout=None):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return _FakeResponse(
+                            payload[:5],
+                            status=200,
+                            headers={"Content-Length": str(len(payload))},
+                        )
+                    return _FakeResponse(
+                        payload,
+                        status=200,
+                        headers={"Content-Length": str(len(payload))},
+                    )
+
+            trunc_sleeps = []
+            trunc_opener = _TruncatedThenOkOpener()
+            trunc_out = Path(tmp) / "trunc.bin"
+            releases.download_verified(
+                "https://hotfix.cindy.app/cindy/trunc.bin",
+                trunc_out,
+                expected_sha,
+                expected_size=len(payload),
+                opener=trunc_opener,
+                max_attempts=2,
+                retry_delay=1,
+                sleep=trunc_sleeps.append,
+            )
+            self.assertEqual(trunc_out.read_bytes(), payload)
+            self.assertEqual(trunc_opener.calls, 2)
+            self.assertEqual(trunc_sleeps, [1])
 
     def test_extract_host_archive_verifies_inventory_and_rejects_unsafe_members(self):
         with tempfile.TemporaryDirectory() as tmp:

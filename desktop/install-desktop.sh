@@ -182,7 +182,7 @@ else
     [[ -z $depends ]] || apt-get satisfy -y --no-install-recommends "$depends"
     prefix="$home/.local/opt/cindy-$region"
     chmod 644 "$deb"
-    "${as_ubuntu[@]}" bash "$payload/usr/lib/cindy/resources/linux/install-user.sh" --install "$deb" "$hash" "$prefix"
+    (cd "$home" && "${as_ubuntu[@]}" bash "$payload/usr/lib/cindy/resources/linux/install-user.sh" --install "$deb" "$hash" "$prefix")
     mapfile -t build <"$prefix/current/resources/linux-build-info"
     if [[ $(<"$prefix/.cindy-user-install") != "cindy-user-install-v1:$region" || ${build[3]:-} != "$region" ]]; then
       echo "The $region installation holds another region's release" >&2
