@@ -69,7 +69,7 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
 - `TagResource` 限构建区（如 `ap-southeast-1`）内的 `Instance/*`，仅允许写入 `Project=CindyImageBuilder` 与 `["Project", "CindyBuilderRuntime"]` 标签键，并通过 `DenyTaggingExistingCindyInstances` 与 `DenyEntitledUserInstances` 显式拒绝改写任何已带 `Project=Cindy` 或 `DesktopEntitlement` 标签的实例（AWS `lightsail:CreateInstances` 会在带入待创建标签的情况下校验 `TagResource` 且不传递 `aws:CalledViaLast`，因此不能用 `aws:CalledViaLast` 或 `Null: aws:ResourceTag/Project=false`）。
 - **账号隔离边界**：由于 AWS `lightsail:CreateInstances` 会在无 `aws:CalledViaLast` 的情况下校验 `lightsail:TagResource`，若同一 AWS 账号和构建区里存在**未打 `Project=Cindy` / `DesktopEntitlement` 标签的其它 Lightsail 实例**，该制镜身份理论上仍能为其补打 `Project=CindyImageBuilder` 标签。生产环境建议将 `CindyImageBuilder` 放在**独立 AWS 账号**，或确保同一账号的构建区内不存在其它无关的未标记 Lightsail 实例。
 - `GetInstanceAccessDetails` 用来从 Lightsail 读取临时制镜机的 SSH 主机公钥，脚本只连接公钥对得上的机器；同一个返回里的临时登录凭据不使用、不落盘。
-- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，新增 `TagBuilderOnCreation`（不带 `aws:CalledViaLast`）与 `DenyTaggingExistingCindyInstances`，并在 `OperateAndSnapshotTaggedBuilderInstance` 中加上 `lightsail:GetInstanceAccessDetails`。
+- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，新增或更新 `TagBuilderOnCreation`（不带 `aws:CalledViaLast`），并将旧的 `DenyTaggingExistingProjectInstances` 整条替换为下面的 `DenyTaggingExistingCindyInstances`（不要保留旧拒绝语句，否则仍会阻止 `CreateInstances`）；尚无旧拒绝语句的则新增该语句。同时在 `OperateAndSnapshotTaggedBuilderInstance` 中加上 `lightsail:GetInstanceAccessDetails`。
 
 ```json
 {
