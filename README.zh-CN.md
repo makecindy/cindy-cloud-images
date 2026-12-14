@@ -186,8 +186,9 @@ sudo reboot
 desktop/   桌面镜像：安装脚本、首次开机的激活与更新、XFCE 外观
 host/      Host 镜像：发行包安装脚本、已交付机器的原地更新和每台机器独立的密钥环设置
 common/    两种镜像共用：离线封存（或在制镜机下次开机时封存）、SSH 访问闸门、区域读取脚本和没选中区域的清理
+automation/ 自动化制镜：官方双区发布清单解析与校验、机内制备脚本、腾讯云 Lighthouse 与 AWS Lightsail 编排入口
 scripts/   本地开发辅助工具（DCO 签名 Hook 安装与提交自查）
-docs/      交付验收清单和制镜机维护
+docs/      交付验收清单、制镜机维护与自动化制镜运维指南
 ```
 
 每个目录的测试和它覆盖的代码放在一起。
@@ -199,6 +200,7 @@ docs/      交付验收清单和制镜机维护
 ## 文档
 
 - [Cindy 交付验收清单](docs/cindy-readiness.md)：每种镜像准备了哪些能力、权限由谁授予，以及首次开机的验收项。
+- [自动化镜像构建工作流](docs/automated-image-builds.md)：定时拉取官方双区桌面与 Host 发布包并自动出图的工作流、运行机所需密钥清单与运维接入步骤。
 - [制镜机维护](docs/builder-maintenance.md)：共用的制镜机、制镜身份、续费检查和各地区发布。
 - [桌面外观](desktop/appearance/README.md)（英文）：壁纸、主题和底栏的默认配置。
 - [参与贡献](CONTRIBUTING.zh-CN.md)：哪些内容属于这里、改动怎样验证，以及提交怎样签名（DCO）。

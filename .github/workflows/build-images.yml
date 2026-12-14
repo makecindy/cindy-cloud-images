@@ -1,0 +1,123 @@
+# Scheduled and on-demand Cindy cloud image builder.
+#
+# Security: this workflow NEVER triggers on pull_request or untrusted fork events so a
+# self-hosted builder runner only executes code merged into the protected main branch
+# (or explicitly dispatched by repository maintainers).
+#
+# Credentials (Tencent Cloud CAM keys, AWS IAM keys/profile/role, and builder instance IDs)
+# are NOT stored in this repository. Ops configures them directly on the runner machine
+# (for example in /etc/cindy-image-builder/credentials.env or ~/.aws/credentials).
+# See docs/automated-image-builds.md for the full setup checklist.
+name: Build Cloud Images
+
+on:
+  schedule:
+    # Daily at 02:00 UTC (10:00 Asia/Shanghai). Builds are skipped when the cn+global
+    # release fingerprint already exists in the build region.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Cloud provider(s) to build"
+        type: choice
+        default: both
+        options:
+          - both
+          - tencent
+          - aws
+      runtime:
+        description: "Image runtime(s) to build"
+        type: choice
+        default: both
+        options:
+          - both
+          - desktop
+          - host
+      force:
+        description: "Rebuild even when an image/snapshot for the latest release already exists"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Inspect manifests and existing cloud images without resetting or creating instances"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cindy-cloud-image-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'makecindy/cindy-cloud-images'
+    runs-on: ${{ fromJSON(vars.IMAGE_BUILDER_RUNNER || '["self-hosted", "cindy-image-builder"]') }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check manifests and build cloud images
+        env:
+          INPUT_PROVIDER: ${{ inputs.provider || 'both' }}
+          INPUT_RUNTIME: ${{ inputs.runtime || 'both' }}
+          INPUT_FORCE: ${{ inputs.force || false }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          VAR_TENCENT_REGION: ${{ vars.TENCENT_BUILDER_REGION }}
+          VAR_AWS_REGION: ${{ vars.AWS_BUILDER_REGION }}
+          VAR_AWS_AZ: ${{ vars.AWS_BUILDER_AZ }}
+          VAR_TENCENT_COPY_REGIONS: ${{ vars.TENCENT_COPY_REGIONS }}
+          VAR_AWS_COPY_REGIONS: ${{ vars.AWS_COPY_REGIONS }}
+        run: |
+          set -euo pipefail
+          args=(
+            --provider "$INPUT_PROVIDER"
+            --runtime "$INPUT_RUNTIME"
+            --tencent-repo-slug "$GITHUB_REPOSITORY"
+            --tencent-repo-ref "$GITHUB_SHA"
+            --summary-json "$RUNNER_TEMP/build-report.json"
+            --summary-markdown "$RUNNER_TEMP/build-report.md"
+          )
+          if [ "$INPUT_FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ -n "$VAR_TENCENT_REGION" ]; then
+            args+=(--tencent-region "$VAR_TENCENT_REGION")
+          fi
+          if [ -n "$VAR_AWS_REGION" ]; then
+            args+=(--aws-region "$VAR_AWS_REGION")
+          fi
+          if [ -n "$VAR_AWS_AZ" ]; then
+            args+=(--aws-az "$VAR_AWS_AZ")
+          fi
+          if [ -n "$VAR_TENCENT_COPY_REGIONS" ]; then
+            args+=(--tencent-copy-regions "$VAR_TENCENT_COPY_REGIONS")
+          fi
+          if [ -n "$VAR_AWS_COPY_REGIONS" ]; then
+            args+=(--aws-copy-regions "$VAR_AWS_COPY_REGIONS")
+          fi
+          python3 automation/build_images.py "${args[@]}"
+
+      - name: Publish build summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/build-report.md" ]; then
+            cat "$RUNNER_TEMP/build-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload build report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-image-build-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/build-report.json
+            ${{ runner.temp }}/build-report.md
+          retention-days: 30
+          if-no-files-found: ignore
