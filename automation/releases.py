@@ -11,6 +11,7 @@ from argparse import ArgumentParser
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
+import urllib.error
 from urllib.parse import urljoin, urlparse
 import urllib.request
 
@@ -402,50 +405,72 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def download_verified(url, destination, expected_sha256, expected_size=None, opener=None, timeout=300):
+def download_verified(
+    url,
+    destination,
+    expected_sha256,
+    expected_size=None,
+    opener=None,
+    timeout=300,
+    max_attempts=3,
+    retry_delay=2,
+    sleep=time.sleep,
+):
     """Download an artifact over HTTPS without redirects and verify its SHA-256 and optional size."""
     parsed = urlparse(url)
     if parsed.scheme != "https" and opener is None:
         raise ReleaseManifestError(f"Refusing non-HTTPS artifact URL: {url}")
     if not SHA256_RE.fullmatch(expected_sha256):
         raise ReleaseManifestError("Invalid expected SHA-256")
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
     dest = Path(destination)
     dest.parent.mkdir(parents=True, exist_ok=True)
     http_opener = opener or urllib.request.build_opener(_NoRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "cindy-cloud-images"})
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".download-", dir=dest.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        digest = hashlib.sha256()
-        total = 0
-        with os.fdopen(fd, "wb") as out, http_opener.open(req, timeout=timeout) as response:
-            status = getattr(response, "status", 200)
-            if status != 200:
-                raise ReleaseManifestError(f"HTTP {status} downloading {url}")
-            while chunk := response.read(1024 * 1024):
-                total += len(chunk)
-                if total > MAX_ARTIFACT_BYTES:
-                    raise ReleaseManifestError(f"Downloaded artifact exceeds size limit: {url}")
-                if expected_size is not None and total > expected_size:
-                    raise ReleaseManifestError(
-                        f"Downloaded artifact exceeds declared size ({expected_size} bytes): {url}"
-                    )
-                digest.update(chunk)
-                out.write(chunk)
-        if expected_size is not None and total != expected_size:
-            raise ReleaseManifestError(
-                f"Downloaded artifact size mismatch for {url}: got {total}, expected {expected_size}"
-            )
-        actual_sha = digest.hexdigest()
-        if actual_sha != expected_sha256:
-            raise ReleaseManifestError(
-                f"Downloaded artifact SHA-256 mismatch for {url}: got {actual_sha}, expected {expected_sha256}"
-            )
-        tmp_path.replace(dest)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    for attempt in range(1, max_attempts + 1):
+        fd, tmp_name = tempfile.mkstemp(prefix=".download-", dir=dest.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            digest = hashlib.sha256()
+            total = 0
+            with os.fdopen(fd, "wb") as out, http_opener.open(req, timeout=timeout) as response:
+                status = getattr(response, "status", 200)
+                if status != 200:
+                    raise ReleaseManifestError(f"HTTP {status} downloading {url}")
+                while chunk := response.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > MAX_ARTIFACT_BYTES:
+                        raise ReleaseManifestError(f"Downloaded artifact exceeds size limit: {url}")
+                    if expected_size is not None and total > expected_size:
+                        raise ReleaseManifestError(
+                            f"Downloaded artifact exceeds declared size ({expected_size} bytes): {url}"
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+            if expected_size is not None and total != expected_size:
+                raise ReleaseManifestError(
+                    f"Downloaded artifact size mismatch for {url}: got {total}, expected {expected_size}"
+                )
+            actual_sha = digest.hexdigest()
+            if actual_sha != expected_sha256:
+                raise ReleaseManifestError(
+                    f"Downloaded artifact SHA-256 mismatch for {url}: got {actual_sha}, expected {expected_sha256}"
+                )
+            tmp_path.replace(dest)
+            return dest
+        except ReleaseManifestError:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError):
+            tmp_path.unlink(missing_ok=True)
+            if attempt >= max_attempts:
+                raise
+            sleep(retry_delay * attempt)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return dest
 
 

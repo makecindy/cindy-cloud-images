@@ -281,6 +281,7 @@ def build_remote_prepare_script(pair, repo_slug, repo_ref):
             "set -euo pipefail",
             "rm -rf /tmp/cindy-build",
             "mkdir -p /tmp/cindy-build/repo /tmp/cindy-build/stage",
+            "cd /tmp",
             f"printf '%s' {shlex.quote(lock_b64)} | base64 -d > /tmp/cindy-build/lock.json",
             f"curl --fail --silent --show-error --retry 3 --location {shlex.quote(tarball_url)} "
             "| tar -xzf - --strip-components=1 -C /tmp/cindy-build/repo",

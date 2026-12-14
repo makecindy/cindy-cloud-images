@@ -66,9 +66,9 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
 
 **AWS IAM 最小权限策略参考**（仅允许创建/操作带 `Project=CindyImageBuilder` 标签的临时制镜机，显式拒绝接触任何用户云主机）：
 
-- 制镜身份不能直接给已有资源打标签：`TagResource` 只在 Lightsail 代为给新建实例打标签时放行（`aws:CalledViaLast`），否则给任意实例补上 `Project=CindyImageBuilder` 就能重启、删除或给它打快照。
+- `TagResource` 限 `arn:aws:lightsail:*:<账号ID>:Instance/*`，且仅允许写入 `Project=CindyImageBuilder` 与 `["Project", "CindyBuilderRuntime"]` 标签键（IAM 用户直接调用 `lightsail:CreateInstances` 时 AWS 不会传递 `aws:CalledViaLast`，不能附加该条件）；同时通过 `DenyEntitledUserInstances` 显式拒绝所有带 `DesktopEntitlement` 的用户云主机。
 - `GetInstanceAccessDetails` 用来从 Lightsail 读取临时制镜机的 SSH 主机公钥，脚本只连接公钥对得上的机器；同一个返回里的临时登录凭据不使用、不落盘。
-- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，并新增 `TagBuilderOnCreation` 与 `GetInstanceAccessDetails`。
+- 按本文旧版本建过策略的，要按下面替换 `CreateTaggedBuilderInstance`，并新增 `TagBuilderOnCreation`（不带 `aws:CalledViaLast`）与 `GetInstanceAccessDetails`。
 
 ```json
 {
@@ -115,8 +115,7 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
       "Resource": "arn:aws:lightsail:*:<账号ID>:Instance/*",
       "Condition": {
         "StringEquals": {
-          "aws:RequestTag/Project": "CindyImageBuilder",
-          "aws:CalledViaLast": "lightsail.amazonaws.com"
+          "aws:RequestTag/Project": "CindyImageBuilder"
         },
         "ForAllValues:StringEquals": {
           "aws:TagKeys": ["Project", "CindyBuilderRuntime"]

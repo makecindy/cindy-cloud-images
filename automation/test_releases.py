@@ -6,6 +6,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+import urllib.error
 
 from automation import releases
 
@@ -185,6 +186,52 @@ class ReleasesTest(unittest.TestCase):
                     expected_size=len(payload) + 1,
                     opener=_FakeOpener(payload),
                 )
+
+    def test_download_verified_retries_transient_errors_only(self):
+        payload = b"retry-cindy-artifact"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        class _FlakyOpener:
+            def __init__(self, failures_left, exc):
+                self.calls = 0
+                self._failures_left = failures_left
+                self._exc = exc
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                if self.calls <= self._failures_left:
+                    raise self._exc
+                return _FakeResponse(payload, status=200)
+
+        sleeps = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "ok.bin"
+            opener = _FlakyOpener(2, urllib.error.URLError("transient reset"))
+            releases.download_verified(
+                "https://hotfix.cindy.app/cindy/ok.bin",
+                out,
+                expected_sha,
+                expected_size=len(payload),
+                opener=opener,
+                max_attempts=3,
+                retry_delay=1,
+                sleep=sleeps.append,
+            )
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual(opener.calls, 3)
+            self.assertEqual(sleeps, [1, 2])
+
+            bad_opener = _FakeOpener(payload, status=502)
+            with self.assertRaises(releases.ReleaseManifestError):
+                releases.download_verified(
+                    "https://hotfix.cindy.app/cindy/bad.bin",
+                    Path(tmp) / "bad.bin",
+                    expected_sha,
+                    opener=bad_opener,
+                    max_attempts=3,
+                    sleep=sleeps.append,
+                )
+            self.assertEqual(sleeps, [1, 2])
 
     def test_extract_host_archive_verifies_inventory_and_rejects_unsafe_members(self):
         with tempfile.TemporaryDirectory() as tmp:
