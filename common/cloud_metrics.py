@@ -85,24 +85,40 @@ WantedBy=multi-user.target
 
 # ---- installing ---------------------------------------------------------------------------------
 
+def _differs(path, text):
+    return path.is_symlink() or not path.is_file() or path.read_text() != text
+
+
 def install(root):
-    """Installs the service into an image root. It waits until the deployment writes metrics.json."""
+    """Installs the service into an image root. It waits until the deployment writes metrics.json.
+
+    Returns whether anything changed, so a running agent is restarted only for new code or a new unit."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ssh_access_gate  # noqa: E402 - only the installer needs it, never the installed agent
 
     root = Path(root).resolve()
-    ssh_access_gate.write_file(root, root / AGENT, Path(__file__).read_text(), 0o755)
+    agent, code = root / AGENT, Path(__file__).read_text()
     system = root / "etc/systemd/system"
-    ssh_access_gate.write_file(root, system / UNIT_NAME, UNIT, 0o644)
+    unit = system / UNIT_NAME
+    changed = _differs(agent, code) or _differs(unit, UNIT)
+    ssh_access_gate.write_file(root, agent, code, 0o755)
+    ssh_access_gate.write_file(root, unit, UNIT, 0o644)
     link = system / WANTS / UNIT_NAME
     target = "/etc/systemd/system/" + UNIT_NAME
     ssh_access_gate._inside(root, link)
     if link.is_symlink() and os.readlink(link) == target:
-        return
+        return changed
     if link.exists() or link.is_symlink():
         raise ValueError("Unexpected file in image root: %s" % link)
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target)
+    return True
+
+
+def masked(root):
+    """Whether an administrator masked the service (its unit linked to /dev/null): then it is left alone."""
+    unit = Path(root) / "etc/systemd/system" / UNIT_NAME
+    return unit.is_symlink() and os.readlink(unit) == "/dev/null"
 
 
 def parse_config(text):

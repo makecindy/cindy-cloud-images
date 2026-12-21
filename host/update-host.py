@@ -413,11 +413,19 @@ METRICS_SERVICE = "cindy-cloud-metrics.service"
 
 
 def ensure_metrics(m, config):
-    """Installs the CPU, memory and disk reports and starts them on their current version; never raises."""
+    """Installs the CPU, memory and disk reports and starts them on their current version; never raises.
+
+    A masked service is left alone. An unchanged one is only started if it is not running: a restart would drop the
+    samples it holds while the deployment cannot take them. The agent rereads metrics.json every minute."""
     try:
-        image.cloud_metrics.install(m.root)
+        if image.cloud_metrics.masked(m.root):
+            return "masked"
+        changed = image.cloud_metrics.install(m.root)
         if config is not None:
             image.cloud_metrics.write_config(m.root, config)
+        if not changed:
+            must(m.run(["systemctl", "start", METRICS_SERVICE]), "Starting the metrics service")
+            return "current"
         must(m.run(["systemctl", "daemon-reload"]), "Reloading systemd")
         must(m.run(["systemctl", "restart", METRICS_SERVICE]), "Starting the metrics service")
         return "installed"
