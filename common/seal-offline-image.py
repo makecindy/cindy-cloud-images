@@ -14,6 +14,10 @@ USER_RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?-[a-f0-9]
 REMOVAL_SERVICE = "etc/systemd/system/cindy-cloud-remove-unselected.service"
 REMOVAL_TIMER = "cindy-cloud-remove-unselected.timer"
 HOST_RELEASE = re.compile(r"^  (cn|global)\) release=/opt/cindy-cloud-host/([a-f0-9]{64}) ;;$", re.M)
+# common/cloud_metrics.py: the service, and where it keeps the AWS signing key each machine creates for itself.
+METRICS_AGENT = "usr/local/lib/cindy-cloud-metrics/agent"
+METRICS_UNIT = "cindy-cloud-metrics.service"
+METRICS_STATE = "var/lib/cindy-cloud-metrics"
 
 
 def check_user_installs(owner):
@@ -195,6 +199,21 @@ def _verify_host_baseline(root, checked):
         raise ValueError("ufw.service must be enabled before sealing")
 
 
+def _verify_metrics(root, checked):
+    """The CPU, memory and disk reports are installed and enabled, and no machine's signing key came along."""
+    unit = checked("etc/systemd/system/" + METRICS_UNIT)
+    if not checked(METRICS_AGENT).is_file() or not unit.is_file():
+        raise ValueError("Cloud metrics service missing")
+    link = root / "etc/systemd/system/multi-user.target.wants" / METRICS_UNIT
+    if link.parent.resolve() != link.parent:
+        raise ValueError("Unexpected image link: " + str(link.parent.relative_to(root)))
+    if not link.is_symlink() or os.readlink(link) != "/etc/systemd/system/" + METRICS_UNIT:
+        raise ValueError("Cloud metrics service is not enabled")
+    state = checked(METRICS_STATE)
+    if state.exists() and (not state.is_dir() or any(state.iterdir())):
+        raise ValueError("Cloud metrics signing key is present in builder")
+
+
 def seal(root):
     root = root.resolve(strict=True)
     if root == Path("/"):
@@ -217,6 +236,7 @@ def seal(root):
         raise ValueError("Region reader missing")
     _verify_host_baseline(root, checked)
     _verify_owner_ssh(root, checked)
+    _verify_metrics(root, checked)
     owner = checked("home/ubuntu")
     for name in (
         ".local/share/keyrings",
@@ -280,8 +300,8 @@ def seal(root):
     if snap_keys.exists() and any(snap_keys.iterdir()):
         raise ValueError("Snap device private keys are present")
     if identity_dir.exists() and any(
-        entry.name.startswith((".instance-key.", ".enroll."))
-        or entry.name in ("instance-key.pem", "enrollment.json")
+        entry.name.startswith((".instance-key.", ".enroll.", ".metrics.json."))
+        or entry.name in ("instance-key.pem", "enrollment.json", "metrics.json")
         for entry in identity_dir.iterdir()
     ):
         raise ValueError("Guest enrollment is present")

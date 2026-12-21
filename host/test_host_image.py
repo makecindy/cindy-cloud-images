@@ -112,6 +112,9 @@ class HostImageTest(unittest.TestCase):
         self.assertIn("ExposeAuthInfo yes", sshd.read_text())
         self.assertIn("TrustedUserCAKeys none\n", sshd.read_text())
         self.assertTrue((root / "etc/systemd/system/sockets.target.wants/cindy-ssh-access-gate.service").is_symlink())
+        self.assertTrue((root / "usr/local/lib/cindy-cloud-metrics/agent").is_file())
+        self.assertTrue((root / "etc/systemd/system/multi-user.target.wants/cindy-cloud-metrics.service").is_symlink())
+        self.assertFalse((root / "etc/cindy-cloud/metrics.json").exists(), "Only provisioning configures reports")
         outside = self.work / "outside"
         outside.write_text("outside")
         sshd.unlink()

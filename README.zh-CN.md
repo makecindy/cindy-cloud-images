@@ -37,9 +37,16 @@
 | **语言与显示** | 十种界面语言，中日韩字体和 emoji 字体，1600 × 1000 或 1920 × 1080 | 随 Ubuntu 基础环境 |
 | **区域** | 同一镜像服务国内和国际机器，启动交付指定区域的 Cindy，首次登录成功后删除另一个区域的发行包 | 同左 |
 | **Cindy 更新** | 首次开机装上最新正式版，之后空闲时自动安装更新 | 固定为镜像里的版本 |
+| **机器状态** | 每分钟向交付服务上报 CPU、内存和磁盘，Cindy 停止运行或磁盘写满时照常上报（[见下文](#机器状态上报)） | 同左 |
 | **外观** | Cindy Whisper 壁纸、深色窗口，底栏固定 Cindy、Chrome、文件和终端 | — |
 
 每台机器都有自己的身份。封存镜像时会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，镜像里还留着注册文件、密钥环状态或浏览器配置时拒绝封存。SSH 只接受机主设备的公钥，由机器上的 Cindy 维护，也不认任何用户证书颁发机构签发的证书（比如 Lightsail 网页 SSH 用的那个）。两套配方都会禁用 `ubuntu` 的系统密码登录（`usermod -p '*' ubuntu`，保留 SSH 公钥登录和免密 sudo）并默认开启 `ufw` 防火墙（默认拒绝所有入站、放行出站、仅放行 TCP 22），用户在机内启动的服务默认不对外暴露，需要对外开放端口时可自行用 `ufw` 放行；封存时会校验这两项基线。
+
+## 机器状态上报
+
+两套配方都会安装 `cindy-cloud-metrics.service`（[`common/cloud_metrics.py`](common/cloud_metrics.py)）。这是一个以 root 运行、和 Cindy 互相独立的系统服务，让机主和所在组织看到机器的运行状况，也便于排查 Cindy 为什么停了。它每分钟采样一次：CPU（繁忙、等待磁盘和被宿主机占用的比例）、内存和交换区、根文件系统的空间和 inode、负载、开机时长，以及 Cindy 的进程是否在运行、占了多少内存。采样只读 `/proc` 和文件系统计数，样本先存在内存里（连不上交付服务时最多保留三小时），再通过 HTTPS 发出，所以磁盘写满也不影响它工作。服务以低优先级运行，最多占用 10% 的 CPU 和 64 MiB 内存。
+
+交付服务开通机器或更新 Host 时写入 `/etc/cindy-cloud/metrics.json`（`endpoint`、`requestId`、`identity`）。在此之前服务只等待，所以制镜机和没有交付的镜像不会上报。每次上报都用交付服务认得的 Ed25519 密钥签名：腾讯云 Lighthouse（`instance-key`）用开机引导生成的 `/etc/cindy-cloud/instance-key.pem`；AWS Lightsail（`aws-iid`）没有这把密钥，由服务在 `/var/lib/cindy-cloud-metrics`（仅 root 可读）生成一次，交付服务要求时（HTTP 428）用 AWS 签名的实例身份文档绑定。签名内容依次是 `cindy-metrics-v1`、类型（`metrics` 或 `key`）、订单、时间戳和请求体的 SHA-256，每项一行。运行 `sudo /usr/local/lib/cindy-cloud-metrics/agent sample` 可打印一次样本。
 
 ## 从干净的 Ubuntu 到开箱即用
 
@@ -157,6 +164,8 @@ python3 host/build-update-command.py --output update.sh -- \
 
 传了 `--archive-size` 时，磁盘放不下安装包和解包后的文件就在下载前停下；下载一超过声明的大小就中止，异常或过大的响应不会写满磁盘。
 
+除 `--rollback` 外，每次运行无论 Host 更新结果如何，都会安装或刷新[机器状态上报](#机器状态上报)，并写入交付服务传来的 `--metrics-config`。它不会停止 Host，所以 Host 正忙或已是最新版本时也会装上。安装结果单独记在 `metrics` 里，不影响更新结果。
+
 输出的最后一行是 `CINDY_HOST_UPDATE_RESULT {json}`，退出码的含义见 `host/update-host.py` 里的 `EXIT`。
 
 ## 封存与验证
@@ -167,7 +176,7 @@ python3 host/build-update-command.py --output update.sh -- \
 sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 ```
 
-两种镜像都把 sshd 限制为只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，这个文件由机器上的 Cindy 为机主的设备维护，并设置 `TrustedUserCAKeys none`，云厂商的用户证书也登不进来；镜像还装有一个开机闸门（`common/ssh_access_gate.py`），在 Cindy 重新核对设备名单之前，先扣住 Cindy 写入的公钥列表。sshd 设置会接受机主公钥以外的登录方式时拒绝封存；发现已知的 Cindy 注册文件、密钥环状态、浏览器配置、Snap 凭据或区域文件会拒绝继续。桌面镜像必须带有两个用户级安装（`cindy-cn` 和 `cindy-global`），标记和构建身份与区域一致，里面只有发行文件，并且没有注册过的 Cindy 菜单项；Host 镜像的服务必须在一个 `cn` 和一个 `global` 发行包之间选择；两种镜像都必须装好「首次登录成功后才删除没选中的发行包」。封存会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，让每台新机器都以自己的身份启动。打快照前先卸载封存好的卷。用 [Cindy 交付验收清单](docs/cindy-readiness.md)验收一次性克隆机，并记录发布凭据。
+两种镜像都把 sshd 限制为只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，这个文件由机器上的 Cindy 为机主的设备维护，并设置 `TrustedUserCAKeys none`，云厂商的用户证书也登不进来；镜像还装有一个开机闸门（`common/ssh_access_gate.py`），在 Cindy 重新核对设备名单之前，先扣住 Cindy 写入的公钥列表。sshd 设置会接受机主公钥以外的登录方式时拒绝封存；发现已知的 Cindy 注册文件（包括 `metrics.json`）、密钥环状态、浏览器配置、Snap 凭据或区域文件会拒绝继续；没有启用机器状态服务，或者 `/var/lib/cindy-cloud-metrics`（机器存放签名密钥的地方）里有任何文件，也会拒绝封存。桌面镜像必须带有两个用户级安装（`cindy-cn` 和 `cindy-global`），标记和构建身份与区域一致，里面只有发行文件，并且没有注册过的 Cindy 菜单项；Host 镜像的服务必须在一个 `cn` 和一个 `global` 发行包之间选择；两种镜像都必须装好「首次登录成功后才删除没选中的发行包」。封存会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，让每台新机器都以自己的身份启动。打快照前先卸载封存好的卷。用 [Cindy 交付验收清单](docs/cindy-readiness.md)验收一次性克隆机，并记录发布凭据。
 
 ### 没有救援系统的云（AWS Lightsail）
 
@@ -185,7 +194,7 @@ sudo reboot
 ```text
 desktop/   桌面镜像：安装脚本、首次开机的激活与更新、XFCE 外观
 host/      Host 镜像：发行包安装脚本、已交付机器的原地更新和每台机器独立的密钥环设置
-common/    两种镜像共用：离线封存（或在制镜机下次开机时封存）、SSH 访问闸门、区域读取脚本和没选中区域的清理
+common/    两种镜像共用：离线封存（或在制镜机下次开机时封存）、SSH 访问闸门、区域读取脚本、没选中区域的清理和机器状态上报
 automation/ 自动化制镜：官方双区发布清单解析与校验、机内制备脚本、腾讯云 Lighthouse 与 AWS Lightsail 编排入口
 scripts/   本地开发辅助工具（DCO 签名 Hook 安装与提交自查）
 docs/      交付验收清单、制镜机维护与自动化制镜运维指南

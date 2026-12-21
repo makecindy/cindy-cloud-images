@@ -50,6 +50,8 @@ ExposeAuthInfo yes
 SSH
   # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
   python3 "$desktop_dir/../common/ssh_access_gate.py" /
+  # CPU, memory and disk reports that go on when Cindy is down or the disk is full; idle until provisioned.
+  python3 "$desktop_dir/../common/cloud_metrics.py" /
 fi
 id ubuntu >/dev/null
 exec 9>/run/lock/cindy-cloud-desktop-install

@@ -221,6 +221,11 @@ class DesktopImageRecipeTest(unittest.TestCase):
         ):
             self.assertIn(line, drop_in)
 
+    def test_the_image_reports_cpu_memory_and_disk_apart_from_cindy(self):
+        prepare = INSTALLER[INSTALLER.index("if $prepare_only; then\n"):]
+        prepare = prepare[:prepare.index("\nfi\n")]
+        self.assertIn('python3 "$desktop_dir/../common/cloud_metrics.py" /', prepare)
+
     def test_the_user_installs_may_use_the_electron_sandbox(self):
         self.assertIn(
             "profile cindy-cloud-desktop $home/.local/opt/cindy-{cn,global}/releases/*/Cindy flags=(unconfined) {\n"
