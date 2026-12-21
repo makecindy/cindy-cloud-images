@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -46,6 +47,7 @@ WantedBy=default.target
 
 
 METRICS_CALLS = [["systemctl", "daemon-reload"], ["systemctl", "restart", "cindy-cloud-metrics.service"]]
+METRICS_CURRENT_CALLS = [["systemctl", "start", "cindy-cloud-metrics.service"]]
 METRICS_CONFIG = json.dumps({"endpoint": "https://auth.example.test/api/auth/cloud-computers",
                              "requestId": "0f8fad5b-d9cb-469f-a165-70867728950e", "identity": "aws-iid"})
 
@@ -390,6 +392,32 @@ class UpdateHostTest(unittest.TestCase):
         written = json.loads((self.root / "etc/cindy-cloud/metrics.json").read_text())
         self.assertEqual(written, json.loads(METRICS_CONFIG))
         self.assertEqual(self.system.calls[-2:], METRICS_CALLS)
+
+    def test_unchanged_metrics_service_is_not_restarted(self):
+        self.run_update("--metrics-config", METRICS_CONFIG)
+        self.system.calls.clear()
+        status, report = self.run_update("--metrics-config", METRICS_CONFIG)
+        self.assertEqual((report["result"], report["metrics"]), ("already-current", "current"))
+        # Only started if it was not running: a restart would drop the samples it holds during an outage.
+        self.assertEqual(self.system.calls, METRICS_CURRENT_CALLS)
+
+    def test_masked_metrics_service_is_left_alone_and_never_holds_the_update_back(self):
+        unit = self.root / "etc/systemd/system/cindy-cloud-metrics.service"
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.symlink_to("/dev/null")
+        status, report = self.run_update("--metrics-config", METRICS_CONFIG)
+        self.assertEqual((status, report["result"], report["metrics"]), (0, "updated", "masked"))
+        self.assertEqual(os.readlink(unit), "/dev/null")
+        self.assertFalse((self.root / "usr/local/lib/cindy-cloud-metrics/agent").exists())
+        self.assertFalse(self.system.ran("systemctl", "restart", "cindy-cloud-metrics.service"))
+
+    def test_unexpected_metrics_files_never_hold_the_update_back(self):
+        link = self.root / "etc/systemd/system/multi-user.target.wants/cindy-cloud-metrics.service"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.write_text("not a link")
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertIn("Unexpected file in image root", report["metrics"])
 
     def test_a_metrics_problem_never_changes_the_update_result(self):
         self.system.metrics_status = 1

@@ -169,7 +169,7 @@ python3 host/build-update-command.py --output update.sh -- \
 
 With `--archive-size`, a machine without room for the archive and its unpacked copy is told before anything is downloaded, and the download stops as soon as it passes the announced size, so a wrong or oversized response cannot fill the disk.
 
-Every run except `--rollback` also installs or refreshes the [machine status reports](#machine-status-reports) and writes the deployment's `--metrics-config`, whatever becomes of the Host update: they never stop the Host, so a busy or already current Host gets them too. The outcome is reported under `metrics` and never changes the update's result.
+Every run except `--rollback` also installs or refreshes the [machine status reports](#machine-status-reports) and writes the deployment's `--metrics-config`, whatever becomes of the Host update: they never stop the Host, so a busy or already current Host gets them too. The outcome is reported under `metrics` and never changes the update's result: `installed` when new code or a new unit was put in place and the service restarted, `current` when nothing changed (the service is only started if it was not running, so the samples it holds while the deployment is unreachable are kept; it rereads `metrics.json` every minute), `masked` when an administrator masked `cindy-cloud-metrics.service`, which is then left alone, or `failed: …`.
 
 The last line of output is `CINDY_HOST_UPDATE_RESULT {json}`; exit codes are listed in `EXIT` in `host/update-host.py`.
 

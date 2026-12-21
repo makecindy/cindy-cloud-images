@@ -188,8 +188,6 @@ profile cindy-host-chromium-{expected} /opt/cindy-cloud-host/{expected}/{CHROMIU
     )
     # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
     ssh_access_gate.install(root)
-    # CPU, memory and disk reports that go on when Cindy is down or the disk is full; idle until provisioned.
-    cloud_metrics.install(root)
 
 
 def runner(digests):
@@ -240,6 +238,9 @@ def install(releases, root, arch):
         install_release(release, root, expected, region, arch)
     for expected in digests.values():
         install_support(root, expected)
+    # CPU, memory and disk reports that go on when Cindy is down or the disk is full; idle until provisioned.
+    # Not in install_support: update-host.py installs them apart, where a problem never holds the update back.
+    cloud_metrics.install(root)
     ssh_access_gate.write_file(root, root / REGION_READER, (COMMON / "region.sh").read_text(), 0o755)
     write_once(
         root, root / RUNNER, runner(digests), 0o755, "Different Host releases are already installed"

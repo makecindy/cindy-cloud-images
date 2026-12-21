@@ -164,7 +164,7 @@ python3 host/build-update-command.py --output update.sh -- \
 
 传了 `--archive-size` 时，磁盘放不下安装包和解包后的文件就在下载前停下；下载一超过声明的大小就中止，异常或过大的响应不会写满磁盘。
 
-除 `--rollback` 外，每次运行无论 Host 更新结果如何，都会安装或刷新[机器状态上报](#机器状态上报)，并写入交付服务传来的 `--metrics-config`。它不会停止 Host，所以 Host 正忙或已是最新版本时也会装上。安装结果单独记在 `metrics` 里，不影响更新结果。
+除 `--rollback` 外，每次运行无论 Host 更新结果如何，都会安装或刷新[机器状态上报](#机器状态上报)，并写入交付服务传来的 `--metrics-config`。它不会停止 Host，所以 Host 正忙或已是最新版本时也会装上。安装结果单独记在 `metrics` 里，不影响更新结果：`installed` 表示装上了新代码或新的服务定义并重启了服务；`current` 表示没有变化，服务只在没运行时才启动，不重启，交付服务连不上期间它暂存的采样不会丢（它每分钟重新读取 `metrics.json`）；`masked` 表示管理员屏蔽了 `cindy-cloud-metrics.service`，不去动它；出错时为 `failed: …`。
 
 输出的最后一行是 `CINDY_HOST_UPDATE_RESULT {json}`，退出码的含义见 `host/update-host.py` 里的 `EXIT`。
 

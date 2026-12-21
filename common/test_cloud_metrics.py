@@ -39,8 +39,8 @@ class InstallTest(unittest.TestCase):
     def test_install_writes_the_agent_and_an_enabled_unit_and_is_repeatable(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            cloud_metrics.install(root)
-            cloud_metrics.install(root)
+            self.assertTrue(cloud_metrics.install(root))
+            self.assertFalse(cloud_metrics.install(root), "Nothing new the second time")
             agent = root / cloud_metrics.AGENT
             self.assertEqual(agent.stat().st_mode & 0o777, 0o755)
             self.assertEqual(agent.read_text(), Path(cloud_metrics.__file__).read_text())
@@ -53,6 +53,9 @@ class InstallTest(unittest.TestCase):
             self.assertNotIn("User=", text)
             link = root / "etc/systemd/system" / cloud_metrics.WANTS / cloud_metrics.UNIT_NAME
             self.assertEqual(os.readlink(link), "/etc/systemd/system/" + cloud_metrics.UNIT_NAME)
+            agent.write_text("older agent")
+            self.assertTrue(cloud_metrics.install(root), "New code")
+            self.assertFalse(cloud_metrics.masked(root))
             link.unlink()
             link.write_text("not a link")
             with self.assertRaises(ValueError):
