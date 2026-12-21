@@ -45,6 +45,11 @@ WantedBy=default.target
 """
 
 
+METRICS_CALLS = [["systemctl", "daemon-reload"], ["systemctl", "restart", "cindy-cloud-metrics.service"]]
+METRICS_CONFIG = json.dumps({"endpoint": "https://auth.example.test/api/auth/cloud-computers",
+                             "requestId": "0f8fad5b-d9cb-469f-a165-70867728950e", "identity": "aws-iid"})
+
+
 class Clock:
     def __init__(self):
         self.now = 0.0
@@ -76,6 +81,7 @@ class FakeSystem:
         self.interrupt_copy = False
         self.ssh_reload_status = 0
         self.online_while_stopping = False
+        self.metrics_status = 0
         self.write_cgroup()
 
     def write_cgroup(self):
@@ -160,6 +166,8 @@ class FakeSystem:
                 raise KeyboardInterrupt  # the automation agent killed the run mid-backup
             shutil.copytree(argv[3], argv[4], symlinks=True)
             return ok()
+        if argv == ["systemctl", "restart", "cindy-cloud-metrics.service"]:
+            return subprocess.CompletedProcess(argv, self.metrics_status, "", "Unit failed")
         if argv == ["systemctl", "try-reload-or-restart", "ssh.service"]:
             return subprocess.CompletedProcess(argv, self.ssh_reload_status, "", "Failed to reload ssh.service")
         if argv[0] in ("sshd", "apparmor_parser") or argv[0] == "systemctl":
@@ -370,11 +378,46 @@ class UpdateHostTest(unittest.TestCase):
         self.assertEqual((status, report["result"]), (6, "failed"))
         self.assertEqual(self.unit(), OLD_UNIT)
 
+    def metrics_installed(self):
+        unit = self.root / "etc/systemd/system/cindy-cloud-metrics.service"
+        link = self.root / "etc/systemd/system/multi-user.target.wants/cindy-cloud-metrics.service"
+        return (self.root / "usr/local/lib/cindy-cloud-metrics/agent").is_file() and unit.is_file() and link.is_symlink()
+
+    def test_update_installs_the_metrics_service_with_the_deployments_configuration(self):
+        status, report = self.run_update("--metrics-config", METRICS_CONFIG)
+        self.assertEqual((status, report["result"], report["metrics"]), (0, "updated", "installed"))
+        self.assertTrue(self.metrics_installed())
+        written = json.loads((self.root / "etc/cindy-cloud/metrics.json").read_text())
+        self.assertEqual(written, json.loads(METRICS_CONFIG))
+        self.assertEqual(self.system.calls[-2:], METRICS_CALLS)
+
+    def test_a_metrics_problem_never_changes_the_update_result(self):
+        self.system.metrics_status = 1
+        status, report = self.run_update()
+        self.assertEqual((status, report["result"]), (0, "updated"))
+        self.assertIn("Starting the metrics service failed", report["metrics"])
+        self.assertFalse((self.root / "etc/cindy-cloud/metrics.json").exists())
+
+    def test_an_invalid_metrics_configuration_is_refused_before_anything_runs(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            updater.main(["--archive", str(self.archive), "--archive-sha256", self.archive_sha,
+                          "--inventory-sha256", self.inventory, "--metrics-config", "{}"], machine=self.machine)
+        self.assertEqual(self.system.calls, [])
+
+    def test_rollback_leaves_the_metrics_service_alone(self):
+        status, report = self.invoke(["--rollback"])
+        self.assertEqual(report["result"], "not-changed")
+        self.assertNotIn("metrics", report)
+        self.assertFalse(self.metrics_installed())
+
     def test_busy_host_is_left_alone(self):
         self.system.extra_processes = ["claude"]
         self.system.write_cgroup()
-        status, report = self.run_update()
+        status, report = self.run_update("--metrics-config", METRICS_CONFIG)
         self.assertEqual((status, report["result"], report["busy"]), (3, "busy", ["claude"]))
+        # The metrics service never stops the Host, so a busy one gets it too.
+        self.assertEqual(report["metrics"], "installed")
+        self.assertTrue(self.metrics_installed())
         self.assertFalse((self.root / updater.RELEASES / self.inventory).exists())
         self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
 
@@ -482,7 +525,7 @@ class UpdateHostTest(unittest.TestCase):
         status, report = self.invoke(["--archive", missing, "--archive-sha256", self.archive_sha,
                                       "--inventory-sha256", self.inventory, "--version", "0.1.160"])
         self.assertEqual((status, report["result"]), (0, "already-current"))
-        self.assertEqual(self.system.calls, [])
+        self.assertEqual(self.system.calls, METRICS_CALLS, "Only the metrics service is installed")
         self.assertFalse((self.root / updater.CACHE).exists())
 
     def test_allow_downgrade_installs_an_older_release(self):
@@ -542,7 +585,7 @@ class UpdateHostTest(unittest.TestCase):
     def test_running_release_is_already_current(self):
         status, report = self.run_update(inventory=OLD)
         self.assertEqual((status, report["result"]), (0, "already-current"))
-        self.assertEqual(self.system.calls, [])
+        self.assertEqual(self.system.calls, METRICS_CALLS, "Only the metrics service is installed")
 
     def test_rollback_on_request_returns_to_previous_release_and_data(self):
         self.assertEqual(self.run_update()[0], 0)

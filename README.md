@@ -40,6 +40,7 @@ running, so its owner can hand it work from their own Cindy account right away.
 | **Language and display** | Ten interface languages, CJK and emoji fonts, 1600 × 1000 or 1920 × 1080 | The Ubuntu base environment |
 | **Region** | One image serves CN and international machines; the provisioned region's Cindy starts, and the other region's release is deleted after the first sign-in | The same |
 | **Cindy updates** | The newest official Cindy on first boot, then updates install while idle | The release baked into the image |
+| **Machine status** | CPU, memory and disk reported to the deployment every minute, also while Cindy is down or the disk is full ([below](#machine-status-reports)) | The same |
 | **Look** | The Cindy Whisper wallpaper, dark window chrome and a bottom panel with Cindy, Chrome, Files and Terminal | — |
 
 Every machine starts as its own. Sealing removes builder identities, SSH host
@@ -51,6 +52,12 @@ password login (`usermod -p '*' ubuntu`, preserving SSH key login and
 passwordless sudo) and enable `ufw` by default (deny incoming, allow outgoing,
 allow TCP 22) so services started on the machine stay closed until the user
 opens a port with `ufw`; sealing verifies both settings.
+
+## Machine status reports
+
+Both recipes install `cindy-cloud-metrics.service` ([`common/cloud_metrics.py`](common/cloud_metrics.py)), a system service that runs as root apart from Cindy, so the owner and their organization can see how the machine is doing and why Cindy may have stopped. Every minute it samples CPU (busy, I/O wait and hypervisor steal), memory and swap, the root filesystem's space and inodes, load, uptime and whether Cindy's processes run, and how much memory they hold. It only reads `/proc` and the filesystem's counters; samples wait in memory (up to three hours while the deployment cannot be reached) and leave over HTTPS, so a full disk does not stop it. It runs at low priority, capped at 10% of a CPU and 64 MiB.
+
+The service waits until the deployment writes `/etc/cindy-cloud/metrics.json` (`endpoint`, `requestId`, `identity`) while provisioning the machine or updating its Host, so builders and unprovisioned images never report. Each report is signed with an Ed25519 key the deployment knows: on Tencent Lighthouse (`instance-key`) the key the guest bootstrap created in `/etc/cindy-cloud/instance-key.pem`; on AWS Lightsail (`aws-iid`), which has no such key, one the service creates once in `/var/lib/cindy-cloud-metrics` (root only) and binds with the instance identity document AWS signs when the deployment asks (HTTP 428). The signed statement is `cindy-metrics-v1`, the kind (`metrics` or `key`), the order, the timestamp and the body's SHA-256, one per line. `sudo /usr/local/lib/cindy-cloud-metrics/agent sample` prints one sample.
 
 ## From a clean Ubuntu to a ready machine
 
@@ -162,6 +169,8 @@ python3 host/build-update-command.py --output update.sh -- \
 
 With `--archive-size`, a machine without room for the archive and its unpacked copy is told before anything is downloaded, and the download stops as soon as it passes the announced size, so a wrong or oversized response cannot fill the disk.
 
+Every run except `--rollback` also installs or refreshes the [machine status reports](#machine-status-reports) and writes the deployment's `--metrics-config`, whatever becomes of the Host update: they never stop the Host, so a busy or already current Host gets them too. The outcome is reported under `metrics` and never changes the update's result.
+
 The last line of output is `CINDY_HOST_UPDATE_RESULT {json}`; exit codes are listed in `EXIT` in `host/update-host.py`.
 
 ## Seal and verify
@@ -172,7 +181,7 @@ For either image, seal the **powered-off image** on the separate machine. Use a 
 sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 ```
 
-Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which Cindy on the machine maintains for the owner's devices, with `TrustedUserCAKeys none` so no cloud's user CA can sign its way in, and install a boot gate (`common/ssh_access_gate.py`) that holds a Cindy-written key list until Cindy has rechecked the device list. Sealing rejects an image whose sshd settings would accept more than the owner's keys, known Cindy enrollment files, keyring state, browser profiles, Snap credentials and a region file. A Desktop image must contain both user installations (`cindy-cn` and `cindy-global`) with matching markers and build identities, holding nothing but release files, and no registered Cindy menu entry. A Host image's service must choose between a `cn` and a `global` release. Both images must remove the unused release only after the first sign-in. Sealing clears builder identities, SSH host keys and cloud-init state so each new instance starts with its own identity. Unmount the sealed volume before snapshotting it. Use the [Cindy readiness checklist](docs/cindy-readiness.md) to validate disposable clones and record the release evidence.
+Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which Cindy on the machine maintains for the owner's devices, with `TrustedUserCAKeys none` so no cloud's user CA can sign its way in, and install a boot gate (`common/ssh_access_gate.py`) that holds a Cindy-written key list until Cindy has rechecked the device list. Sealing rejects an image whose sshd settings would accept more than the owner's keys, known Cindy enrollment files (including `metrics.json`), keyring state, browser profiles, Snap credentials and a region file, an image without the enabled machine status service, and one with anything in `/var/lib/cindy-cloud-metrics`, where a machine keeps its signing key. A Desktop image must contain both user installations (`cindy-cn` and `cindy-global`) with matching markers and build identities, holding nothing but release files, and no registered Cindy menu entry. A Host image's service must choose between a `cn` and a `global` release. Both images must remove the unused release only after the first sign-in. Sealing clears builder identities, SSH host keys and cloud-init state so each new instance starts with its own identity. Unmount the sealed volume before snapshotting it. Use the [Cindy readiness checklist](docs/cindy-readiness.md) to validate disposable clones and record the release evidence.
 
 ### Clouds without a rescue system (AWS Lightsail)
 
@@ -190,7 +199,7 @@ Early in that boot, after the random seed is refreshed and before cloud-init, ne
 ```text
 desktop/    Desktop image: installer, first-boot activation and update, XFCE appearance
 host/       Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
-common/     Shared by both images: offline sealing (or sealing in the builder's next boot), the SSH access gate, the region reader and the unused region's removal
+common/     Shared by both images: offline sealing (or sealing in the builder's next boot), the SSH access gate, the region reader, the unused region's removal and the machine status reports
 automation/ Automated image builds: official dual-region manifest resolver/verifier, on-builder prepare script, and Tencent Lighthouse / AWS Lightsail orchestrators
 scripts/    Local contributor helpers (DCO hook installer and commit checker)
 docs/       Readiness checklist, builder maintenance and automated image build ops guide

@@ -16,6 +16,9 @@ spec = importlib.util.spec_from_file_location(
 )
 removal = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(removal)
+spec = importlib.util.spec_from_file_location("cloud_metrics", Path(__file__).with_name("cloud_metrics.py"))
+cloud_metrics = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cloud_metrics)
 
 
 HOST_DIGESTS = {"cn": "c" * 64, "global": "9" * 64}
@@ -119,6 +122,7 @@ def write_valid_baseline(root):
     if link.exists() or link.is_symlink():
         link.unlink()
     link.symlink_to("/usr/lib/systemd/system/ufw.service")
+    cloud_metrics.install(root)
     return write
 
 
@@ -164,7 +168,8 @@ class SealImageTest(unittest.TestCase):
                 module.seal(root)
             self.assertTrue(host_key.exists())
             snap_key.unlink()
-            for name in ("instance-key.pem", ".instance-key.leftover", ".enroll.leftover"):
+            for name in ("instance-key.pem", ".instance-key.leftover", ".enroll.leftover", "metrics.json",
+                         ".metrics.json.leftover"):
                 identity = write("etc/cindy-cloud/" + name)
                 with self.assertRaisesRegex(ValueError, "Guest enrollment"):
                     module.seal(root)
@@ -203,6 +208,34 @@ class SealImageTest(unittest.TestCase):
             self.assertFalse(host_key.exists() or cloud.exists() or first_boot_update.exists() or selected.exists())
             self.assertFalse(removed.exists(), "Each clone removes its unused release after its own sign-in")
             self.assertFalse(ufw_backup.exists())
+
+    def test_refuses_image_without_metrics_service_or_with_a_signing_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write = write_valid_baseline(root)
+            prepare_host(root)
+            host_key = write("etc/ssh/ssh_host_ed25519_key")
+            link = root / "etc/systemd/system/multi-user.target.wants/cindy-cloud-metrics.service"
+            link.unlink()
+            with self.assertRaisesRegex(ValueError, "Cloud metrics service is not enabled"):
+                module.seal(root)
+            link.symlink_to("/etc/systemd/system/cindy-cloud-metrics.service")
+            agent = root / module.METRICS_AGENT
+            agent.unlink()
+            with self.assertRaisesRegex(ValueError, "Cloud metrics service missing"):
+                module.seal(root)
+            cloud_metrics.install(root)
+            state = root / module.METRICS_STATE
+            state.mkdir(parents=True)
+            for name in ("key.pem", ".key.123"):
+                key = write(module.METRICS_STATE + "/" + name)
+                with self.assertRaisesRegex(ValueError, "Cloud metrics signing key"):
+                    module.seal(root)
+                self.assertTrue(key.exists() and host_key.exists())
+                key.unlink()
+            # The empty directory the service leaves on a builder it started on is fine.
+            module.seal(root)
+            self.assertFalse(host_key.exists())
 
     def test_host_image_selects_between_both_regions(self):
         with tempfile.TemporaryDirectory() as temp:

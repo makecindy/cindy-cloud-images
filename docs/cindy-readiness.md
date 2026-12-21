@@ -13,6 +13,7 @@
 | 语言与显示 | 交付参数决定初始语言、时区和分辨率。预装中文字体和 emoji 字体 | 随 Ubuntu 基础环境 |
 | 区域 | 同一镜像带国内版和国际版，按交付写入的区域文件启动其一，首次登录成功后删除另一个，见下文 | 每次启动运行区域文件指定的发行包，首次登录成功后删除另一个 |
 | Cindy 更新 | 首次开机装上最新正式版；之后由 Cindy 自己更新，无人值守时空闲安装，见下文 | 固定为镜像里的版本 |
+| 机器状态 | `cindy-cloud-metrics.service` 以 root 独立于 Cindy 运行，每分钟上报 CPU、内存、磁盘和 Cindy 进程状态 | 同左 |
 
 一个镜像同时服务国内和国际交付。交付服务只为非国内机器写入区域文件：`(umask 222;printf global>/etc/cindy-cloud/region)`，即内容 `global`（可以有一个换行）、`root:root`、权限 `0444`；国内机器不写，文件不存在按 `cn` 处理。文件存在但内容、属主、权限或类型（如符号链接）不对时不启动 Cindy，并输出原因，绝不改用另一个区域。两种镜像都用 `/usr/local/lib/cindy-cloud/region` 读取它；封存时镜像里不能有这个文件。
 
@@ -62,6 +63,7 @@ Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会
 - **Chrome**。从 Cindy 或终端使用普通 HTTPS 链接打开默认浏览器，检查 Chrome 正常显示真实网页。再用 Cindy 的浏览器工具打开测试页、读取标题、填写表单和下载文件。用 Firefox 再打开同一页作为备用浏览器验收。首次运行出现的浏览器条款由用户处理。
 - **区域与 Cindy 更新**。登录之前 `~/.local/opt` 下两套都在；Cindy 登录成功后几分钟内只剩交付区域的 `cindy-cn` 或 `cindy-global`，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个，`~/.config` 下的用户数据不变。确认 Cindy 进程从它的 `releases/` 下运行且沙箱正常（没有 `--no-sandbox`，启动日志里没有 SUID sandbox 报错）。确认 `~/.config/Cindy/auto-update-settings.json`（国际版为 `CindyGlobal`）内容为 `{"autoRelaunchOnIdle": true}`、权限 600。用 `journalctl -u cindy-cloud-desktop-update` 确认首次开机已检查该区域的更新：清单版本高于镜像时记录装好的版本，否则记录当前已是最新。在「设置 → 关于」里应能看到空闲时自动安装更新的开关，再验收空闲时自动装好新版本。
 - **权限与隔离**。确认购买者能操作、其他账号访问失败。撤销远程控制后复测。断开后再连接，确认服务恢复和输入状态正常。检查镜像克隆中没有构建账号、浏览器历史、已有设备身份或调试端口。`sudo sshd -T | grep -iE '^(authorizedkeysfile|trustedusercakeys) '` 应输出 `authorizedkeysfile .ssh/cindy-owner-authorized-keys` 和 `trustedusercakeys none`；在 AWS Lightsail 上还要确认控制台的网页 SSH 连不进去。
+- **机器状态上报**。交付后 `systemctl is-active cindy-cloud-metrics` 为 `active`，`/etc/cindy-cloud/metrics.json` 存在，`sudo /usr/local/lib/cindy-cloud-metrics/agent sample` 输出合理的 CPU、内存和磁盘数字，交付服务几分钟内收到样本（AWS 首次上报会先绑定签名密钥，之后 `/var/lib/cindy-cloud-metrics/key.pem` 为 root 所有、权限 600）。再分别验证三种情况下样本仍按分钟到达，且数字能反映问题：停止 Cindy（`cindy.running` 变为 `false`）；以 `ubuntu` 用户写满磁盘（例如 `fallocate -l <剩余空间> ~/fill`；`disk.available` 接近 0）；用 `stress-ng --vm` 占满内存。验收完删掉填充文件。
 - **交付耗时**。记录从开通到设备可用、首次打开桌面和浏览器的耗时。首次可用以用户能连接、完成操作为准。
 
 在云桌面的 XFCE 终端中可以先做系统检查，再走完整用户流程。

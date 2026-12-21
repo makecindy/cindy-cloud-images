@@ -28,6 +28,7 @@ FILES = {
     "set-device-name.py": HOST / "set-device-name.py",
     "check-host-chromium.sh": HOST / "check-host-chromium.sh",
     "ssh_access_gate.py": HOST.parent / "common" / "ssh_access_gate.py",
+    "cloud_metrics.py": HOST.parent / "common" / "cloud_metrics.py",
 }
 LIMIT = 64 * 1024
 

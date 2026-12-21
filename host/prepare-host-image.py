@@ -22,6 +22,7 @@ for COMMON in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.
         sys.path.insert(0, str(COMMON))
         break
 import ssh_access_gate  # noqa: E402
+import cloud_metrics  # noqa: E402
 try:
     import unselected_release  # noqa: E402
 except ModuleNotFoundError:  # update-host.py bundles only the updater support files
@@ -187,6 +188,8 @@ profile cindy-host-chromium-{expected} /opt/cindy-cloud-host/{expected}/{CHROMIU
     )
     # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
     ssh_access_gate.install(root)
+    # CPU, memory and disk reports that go on when Cindy is down or the disk is full; idle until provisioned.
+    cloud_metrics.install(root)
 
 
 def runner(digests):

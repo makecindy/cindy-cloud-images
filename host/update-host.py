@@ -19,7 +19,12 @@ docs/cindy-readiness.md:
 
 The update refuses to stop a Host that is running a task unless --force is given, and never replaces a
 newer running release with an older one unless --allow-downgrade is given. --rollback returns
-to the release and data saved by the last update. The last line on stdout is
+to the release and data saved by the last update.
+
+Apart from the Host, every run except --rollback also installs (or refreshes) the CPU, memory and disk reports
+(common/cloud_metrics.py) and writes the deployment's --metrics-config, whatever became of the Host update: they
+never stop the Host, so a busy or already current Host gets them too, and a problem with them is reported under
+`metrics` without changing the result. The last line on stdout is
 `CINDY_HOST_UPDATE_RESULT {json}`; the exit status follows EXIT below.
 """
 
@@ -404,6 +409,22 @@ def install_support(m, inventory):
          "Loading the Chromium AppArmor profile")
 
 
+METRICS_SERVICE = "cindy-cloud-metrics.service"
+
+
+def ensure_metrics(m, config):
+    """Installs the CPU, memory and disk reports and starts them on their current version; never raises."""
+    try:
+        image.cloud_metrics.install(m.root)
+        if config is not None:
+            image.cloud_metrics.write_config(m.root, config)
+        must(m.run(["systemctl", "daemon-reload"]), "Reloading systemd")
+        must(m.run(["systemctl", "restart", METRICS_SERVICE]), "Starting the metrics service")
+        return "installed"
+    except Exception as error:  # noqa: BLE001 - reported; the Host update stands either way
+        return f"failed: {type(error).__name__}: {error}"
+
+
 def check_chromium(m, inventory):
     result = m.user(["/usr/local/lib/cindy-cloud-host/check-chromium", inventory], timeout=120)
     if result.returncode != 0:
@@ -702,11 +723,14 @@ def main(argv=None, machine=None):
                         help="install the release even when the running one is newer")
     parser.add_argument("--force", action="store_true", help="stop the Host even while it runs a task")
     parser.add_argument("--rollback", action="store_true", help="return to the release before the last update")
+    parser.add_argument("--metrics-config", help="the deployment's metrics.json for the CPU, memory and disk reports")
     args = parser.parse_args(argv)
     if args.archive_size is not None and args.archive_size <= 0:
         parser.error("--archive-size must be a positive number of bytes")
     if not args.rollback and not (args.archive and args.archive_sha256 and args.inventory_sha256):
         parser.error("--archive, --archive-sha256 and --inventory-sha256 are required")
+    if args.metrics_config is not None and image.cloud_metrics.parse_config(args.metrics_config) is None:
+        parser.error("--metrics-config is not a valid metrics configuration")
     if machine is None:
         if os.geteuid() != 0:
             parser.error("Run as root on the cloud computer")
@@ -722,9 +746,12 @@ def main(argv=None, machine=None):
             if args.rollback:
                 report.update(rollback(m, args.force))
             else:
-                report.update(update(m, args.archive, args.archive_sha256, args.inventory_sha256,
-                                     args.force, args.edition, args.arch, args.version, args.allow_downgrade,
-                                     args.archive_size))
+                try:
+                    report.update(update(m, args.archive, args.archive_sha256, args.inventory_sha256,
+                                         args.force, args.edition, args.arch, args.version, args.allow_downgrade,
+                                         args.archive_size))
+                finally:
+                    report["metrics"] = ensure_metrics(m, args.metrics_config)
         finally:
             lock.close()
     except Stop as stop:
