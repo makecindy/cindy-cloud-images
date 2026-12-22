@@ -35,7 +35,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from automation.boot_test import (  # noqa: E402
+    TEST_TIMEOUTS,
+    TESTED_TAG_KEY,
+    TESTED_TAG_VALUE,
+    is_tested_snapshot,
+    user_data_script,
+)
 from automation.releases import (  # noqa: E402
+    REGIONS,
     format_image_name,
     name_matches_release,
 )
@@ -482,6 +490,63 @@ def _ensure_snapshot_copies(
     return copied, missing
 
 
+def _boot_test(api, snapshot_name, runtime, bundle_id, availability_zone, poll_interval, sleep, monotonic, log, keep=False):
+    """Starts a throwaway machine from the snapshot, once per region, and waits for its boot test.
+
+    The test runs as user data and powers the machine off once everything passed (see boot_test.py)."""
+    for region in REGIONS:
+        name = f"cindy-builder-test-{runtime}-{region}-{secrets.token_hex(4)}"
+        log(f"[aws/{runtime}] Boot test ({region}): starting {name} from {snapshot_name}...")
+        passed = False
+        try:
+            api.call(
+                "CreateInstancesFromSnapshot",
+                {
+                    "instanceNames": [name],
+                    "availabilityZone": availability_zone,
+                    "instanceSnapshotName": snapshot_name,
+                    "bundleId": bundle_id,
+                    "userData": user_data_script(runtime, region),
+                    "tags": [
+                        {"key": "Project", "value": "CindyImageBuilder"},
+                        {"key": "CindyBuilderRuntime", "value": runtime},
+                    ],
+                },
+            )
+            started = False
+            # Creating the disk from the snapshot and booting come on top of the test itself.
+            deadline = monotonic() + TEST_TIMEOUTS[runtime] + 900
+            while True:
+                try:
+                    state = (api.call("GetInstanceState", {"instanceName": name}).get("state") or {}).get("name")
+                except LightsailApiError as error:
+                    # A machine just asked for may not show yet.
+                    if error.code.rsplit("#", 1)[-1] != "NotFoundException":
+                        raise
+                    state = None
+                started = started or state == "running"
+                if started and state == "stopped":
+                    passed = True
+                    break
+                if monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Boot test of {snapshot_name} did not pass for {region} (machine state={state}); it stays off "
+                        "sale. The machine's own log has the reason: rerun with --keep-builder-on-failure to keep it."
+                    )
+                sleep(poll_interval)
+        finally:
+            if passed or not keep:
+                try:
+                    api.call("DeleteInstance", {"instanceName": name, "forceDeleteAddOns": True})
+                except Exception as cleanup_error:
+                    log(f"[aws/{runtime}] Warning: failed to delete {name}: {cleanup_error}")
+    api.call(
+        "TagResource",
+        {"resourceName": snapshot_name, "tags": [{"key": TESTED_TAG_KEY, "value": TESTED_TAG_VALUE}]},
+    )
+    log(f"[aws/{runtime}] {snapshot_name} passed its boot test and is marked for rollout.")
+
+
 def build_aws_lightsail_image(
     pair,
     region=DEFAULT_REGION,
@@ -490,6 +555,7 @@ def build_aws_lightsail_image(
     force=False,
     dry_run=False,
     copy_regions=(),
+    boot_test=True,
     keep_builder_on_failure=False,
     repo_root=REPO_ROOT,
     client=None,
@@ -516,14 +582,26 @@ def build_aws_lightsail_image(
     ]
     existing_names = [s.get("name", "") for s in regional_snaps if s.get("name")]
 
+    def run_boot_test(name):
+        _boot_test(
+            api, name, pair.runtime, selected_bundle, az, poll_interval, sleep, monotonic, log,
+            keep=keep_builder_on_failure,
+        )
+
     if not force:
-        for snap in regional_snaps:
+        # A forced rebuild leaves several snapshots of one release: the newest is the one that counts.
+        for snap in sorted(regional_snaps, key=lambda s: str(s.get("createdAt") or ""), reverse=True):
             if (
                 snap.get("state") == "available"
                 and snap.get("fromBlueprintId") == UBUNTU_2404_BLUEPRINT
                 and not snap.get("fromAttachedDisks")
                 and name_matches_release(snap.get("name", ""), pair)
             ):
+                tested = is_tested_snapshot(snap)
+                if not tested and boot_test and not dry_run:
+                    # Built by an earlier run whose test failed or never finished.
+                    run_boot_test(snap.get("name"))
+                    tested = True
                 copied, missing = _ensure_snapshot_copies(
                     api,
                     region,
@@ -547,6 +625,7 @@ def build_aws_lightsail_image(
                     "global_version": pair.global_.version,
                     "snapshot_name": snap.get("name"),
                     "snapshot_arn": snap.get("arn"),
+                    "boot_test": "passed" if tested else "not_run",
                     "copied_snapshots": copied,
                     "missing_copy_regions": missing,
                 }
@@ -683,6 +762,8 @@ def build_aws_lightsail_image(
             snap = _wait_for_snapshot(
                 api, snapshot_name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
             )
+            if boot_test:
+                run_boot_test(snapshot_name)
 
             copied, _ = _ensure_snapshot_copies(
                 api,
@@ -709,6 +790,7 @@ def build_aws_lightsail_image(
                 "snapshot_arn": snap.get("arn"),
                 "size_in_gb": snap.get("sizeInGb"),
                 "bundle_id": selected_bundle,
+                "boot_test": "passed" if boot_test else "not_run",
                 "copied_snapshots": copied,
             }
         finally:

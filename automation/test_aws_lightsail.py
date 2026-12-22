@@ -105,6 +105,7 @@ class AwsLightsailTest(unittest.TestCase):
                 "fromBlueprintId": "ubuntu_24_04",
                 "isFromAutoSnapshot": False,
                 "location": {"regionName": "ap-southeast-1"},
+                "tags": [{"key": "CindyBootTest", "value": "passed"}],
             }
         ]
         api = _FakeLightsailClient(lambda r, a, p: {}, snapshots=snaps)
@@ -125,6 +126,7 @@ class AwsLightsailTest(unittest.TestCase):
                 "fromBlueprintId": "ubuntu_24_04",
                 "isFromAutoSnapshot": False,
                 "location": {"regionName": "ap-southeast-1"},
+                "tags": [{"key": "CindyBootTest", "value": "passed"}],
             }
         ]
         regional = {"ap-northeast-1": "available", "eu-west-2": "pending"}
@@ -182,6 +184,71 @@ class AwsLightsailTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             al.build_aws_lightsail_image(pair, copy_regions=["us-east-1"], client=api, log=lambda *_: None)
         self.assertIn("error state", str(ctx.exception))
+
+    def _boot_tests(self, final_state="stopped", **options):
+        pair = _desktop_pair()
+        clock = _Clock()
+        name = releases.format_image_name(pair, build_date="261211")
+        states = {}
+
+        def handler(region, action, params):
+            if action == "CreateInstancesFromSnapshot":
+                states[params["instanceNames"][0]] = ["pending", "running", final_state]
+                return {}
+            if action == "GetInstanceState":
+                seen = states[params["instanceName"]]
+                return {"state": {"name": seen.pop(0) if len(seen) > 1 else seen[0]}}
+            if action in ("DeleteInstance", "TagResource"):
+                return {}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        api = _FakeLightsailClient(
+            handler,
+            snapshots=[
+                {
+                    "name": name, "state": "available", "fromBlueprintId": "ubuntu_24_04",
+                    "location": {"regionName": "ap-southeast-1"},
+                }
+            ],
+        )
+        run = lambda: al.build_aws_lightsail_image(  # noqa: E731
+            pair, client=api, poll_interval=30, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None, **options
+        )
+        return name, api, run
+
+    def test_untested_snapshot_is_tested_in_both_regions_and_tagged(self):
+        name, api, run = self._boot_tests()
+        self.assertEqual(run()["boot_test"], "passed")
+        created = [p for _, a, p in api.calls if a == "CreateInstancesFromSnapshot"]
+        self.assertEqual([p["instanceSnapshotName"] for p in created], [name, name])
+        self.assertIn({"key": "Project", "value": "CindyImageBuilder"}, created[0]["tags"])
+        self.assertTrue(created[0]["userData"].startswith("#!/bin/sh\n"))
+        self.assertNotEqual(created[0]["userData"], created[1]["userData"])
+        deleted = [p["instanceName"] for _, a, p in api.calls if a == "DeleteInstance"]
+        self.assertEqual(deleted, [p["instanceNames"][0] for p in created])
+        self.assertEqual(
+            api.calls[-1][1:],
+            ("TagResource", {"resourceName": name, "tags": [{"key": "CindyBootTest", "value": "passed"}]}),
+        )
+
+    def test_machine_that_never_powers_off_fails_the_test_and_is_deleted(self):
+        _, api, run = self._boot_tests(final_state="running")
+        with self.assertRaises(RuntimeError) as ctx:
+            run()
+        self.assertIn("did not pass for cn", str(ctx.exception))
+        actions = [a for _, a, _ in api.calls]
+        self.assertEqual(actions.count("DeleteInstance"), 1)
+        self.assertNotIn("TagResource", actions)
+
+        _, api, run = self._boot_tests(final_state="running", keep_builder_on_failure=True)
+        with self.assertRaises(RuntimeError):
+            run()
+        self.assertNotIn("DeleteInstance", [a for _, a, _ in api.calls])
+
+    def test_boot_test_can_be_skipped(self):
+        _, api, run = self._boot_tests(boot_test=False)
+        self.assertEqual(run()["boot_test"], "not_run")
+        self.assertEqual(api.calls, [])
 
     def test_host_keys_come_from_lightsail_and_are_pinned(self):
         clock = _Clock()
@@ -267,8 +334,16 @@ class AwsLightsailTest(unittest.TestCase):
                 state["rebooted"] = True
                 return {}
             if action == "GetInstanceState":
+                if params["instanceName"].startswith("cindy-builder-test-"):
+                    return {"state": {"name": state["testing"].pop(0)}}
                 return {"state": {"name": "stopped" if state["rebooted"] else "running"}}
             if action == "CreateInstanceSnapshot":
+                return {}
+            if action == "CreateInstancesFromSnapshot":
+                state["testing"] = ["running", "stopped"]
+                return {}
+            if action == "TagResource":
+                state["tagged"] = params["resourceName"]
                 return {}
             if action == "GetInstanceSnapshot":
                 name = params["instanceSnapshotName"]
@@ -319,6 +394,7 @@ class AwsLightsailTest(unittest.TestCase):
         )
         self.assertEqual(res["status"], "built")
         self.assertEqual(res["size_in_gb"], 80)
+        self.assertEqual((res["boot_test"], state["tagged"]), ("passed", res["snapshot_name"]))
         self.assertEqual(len(res["copied_snapshots"]), 1)
         self.assertEqual(res["copied_snapshots"][0]["region"], "ap-northeast-1")
         actions = [a for _, a, _ in api.calls]

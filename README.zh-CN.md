@@ -195,7 +195,7 @@ sudo reboot
 desktop/   桌面镜像：安装脚本、首次开机的激活与更新、XFCE 外观
 host/      Host 镜像：发行包安装脚本、已交付机器的原地更新和每台机器独立的密钥环设置
 common/    两种镜像共用：离线封存（或在制镜机下次开机时封存）、SSH 访问闸门、区域读取脚本、没选中区域的清理和机器状态上报
-automation/ 自动化制镜：官方双区发布清单解析与校验、机内制备脚本、腾讯云 Lighthouse 与 AWS Lightsail 编排入口
+automation/ 自动化制镜：官方双区发布清单解析与校验、机内制备脚本、腾讯云 Lighthouse 与 AWS Lightsail 编排入口，以及镜像自动上线前必须通过的开机测试
 scripts/   本地开发辅助工具（DCO 签名 Hook 安装与提交自查）
 docs/      交付验收清单、制镜机维护与自动化制镜运维指南
 ```

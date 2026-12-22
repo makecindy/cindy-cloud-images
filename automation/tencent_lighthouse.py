@@ -27,7 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from automation.boot_test import (  # noqa: E402
+    TEST_TIMEOUTS,
+    boot_test_script,
+    is_tested_description,
+    tested_description,
+)
 from automation.releases import (  # noqa: E402
+    REGIONS,
     format_image_description,
     format_image_name,
     name_matches_release,
@@ -154,6 +161,9 @@ class TencentCloudClient:
         self.region = region
         self._opener = opener or urllib.request.urlopen
         self._timeout = timeout
+
+    def with_region(self, region):
+        return TencentCloudClient(self.credentials, region, opener=self._opener, timeout=self._timeout)
 
     def call(self, service, action, params=None):
         if service == "lighthouse":
@@ -395,6 +405,98 @@ def _wait_for_instance(client, instance_id, predicate, timeout_seconds, poll_int
         sleep(poll_interval)
 
 
+def _reset_builder(api, instance_id, blueprint_id, poll_interval, sleep, monotonic):
+    api.call("lighthouse", "ResetInstance", {"InstanceId": instance_id, "BlueprintId": blueprint_id})
+    _wait_for_instance(
+        api,
+        instance_id,
+        lambda inst: inst.get("InstanceState") == "RUNNING"
+        and inst.get("BlueprintId") == blueprint_id
+        and inst.get("LatestOperationState") == "SUCCESS",
+        timeout_seconds=600,
+        poll_interval=poll_interval,
+        sleep=sleep,
+        monotonic=monotonic,
+        label="ResetInstance",
+    )
+
+
+def _wait_for_blueprint(api, blueprint_id, timeout_seconds, poll_interval, sleep, monotonic):
+    deadline = monotonic() + timeout_seconds
+    while True:
+        found = api.call("lighthouse", "DescribeBlueprints", {"BlueprintIds": [blueprint_id]}).get("BlueprintSet") or []
+        state = found[0].get("BlueprintState", "") if found else ""
+        if state == "NORMAL":
+            return found[0]
+        # CREATEFAILED and SYNCING_FAILED in the API reference.
+        if "FAILED" in state:
+            raise RuntimeError(f"Blueprint {blueprint_id} entered failed state: {state}")
+        if monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for blueprint {blueprint_id} to become NORMAL")
+        sleep(poll_interval)
+
+
+def _boot_test(api, instance_id, blueprint_id, runtime, poll_interval, sleep, monotonic, log):
+    """Starts the builder from the finished image, once per region, and runs the boot test on it."""
+    for region in REGIONS:
+        log(f"[tencent/{runtime}] Boot test ({region}): starting {instance_id} from {blueprint_id}...")
+        # Checked every time: a reset wipes the machine.
+        verify_builder_instance(api.describe_instance(instance_id), instance_id)
+        _reset_builder(api, instance_id, blueprint_id, poll_interval, sleep, monotonic)
+        result = _run_tat_command(
+            api,
+            instance_id,
+            command_name=f"cindy-boot-test-{runtime}",
+            script=boot_test_script(runtime, region),
+            timeout_seconds=TEST_TIMEOUTS[runtime],
+            poll_interval=poll_interval,
+            sleep=sleep,
+            monotonic=monotonic,
+        )
+        if result["status"] != "SUCCESS" or result["exit_code"] != 0:
+            raise RuntimeError(
+                f"Boot test of {blueprint_id} failed for {region} "
+                f"(status={result['status']} exit={result['exit_code']}); it stays off sale:\n"
+                f"{result['output'][-4000:]}"
+            )
+
+
+def _missing_copies(api, region, image_name, copy_regions):
+    """Which regions have no copy of the image, and the copies the others have. A synced copy keeps the name."""
+    copies, missing = [], []
+    for target in dict.fromkeys(copy_regions):
+        if not target or target == region:
+            continue
+        named = [
+            bp for bp in api.with_region(target).list_private_blueprints()
+            if bp.get("BlueprintName") == image_name and "FAILED" not in bp.get("BlueprintState", "")
+        ]
+        if named:
+            copies.append({"Region": target, "BlueprintId": named[0].get("BlueprintId")})
+        else:
+            missing.append(target)
+    return copies, missing
+
+
+def _ensure_copies(api, region, blueprint_id, image_name, copy_regions, runtime, poll_interval, sleep, monotonic, log):
+    """Has the image in every region before it goes on sale.
+
+    Lighthouse takes the source out of the NORMAL state while it syncs, so this happens once, for all regions
+    together, and never for an image new machines already start from."""
+    copies, missing = _missing_copies(api, region, image_name, copy_regions)
+    if missing:
+        log(f"[tencent/{runtime}] Syncing blueprint {blueprint_id} to {', '.join(missing)}...")
+        synced = api.call("lighthouse", "SyncBlueprint", {"BlueprintId": blueprint_id, "DestinationRegions": missing})
+        started = synced.get("DestinationRegionBlueprintSet") or []
+        if {item.get("Region") for item in started} != set(missing):
+            raise RuntimeError(f"SyncBlueprint did not start a copy in every one of {', '.join(missing)}")
+        copies.extend(started)
+    for copy in copies:
+        _wait_for_blueprint(api.with_region(copy["Region"]), copy["BlueprintId"], 7200, poll_interval, sleep, monotonic)
+    _wait_for_blueprint(api, blueprint_id, 7200, poll_interval, sleep, monotonic)
+    return copies
+
+
 def build_tencent_image(
     pair,
     instance_id,
@@ -405,6 +507,7 @@ def build_tencent_image(
     force=False,
     dry_run=False,
     copy_regions=(),
+    boot_test=True,
     client=None,
     credentials=None,
     build_date=None,
@@ -431,31 +534,53 @@ def build_tencent_image(
         else ""
     )
 
+    def release_image(blueprint_id, image_name, description):
+        """Tests the image, has it copied everywhere, and only then marks it for cindy-server to roll out."""
+        _boot_test(api, instance_id, blueprint_id, pair.runtime, poll_interval, sleep, monotonic, log)
+        copies = _ensure_copies(
+            api, region, blueprint_id, image_name, copy_regions, pair.runtime, poll_interval, sleep, monotonic, log
+        )
+        api.call(
+            "lighthouse",
+            "ModifyBlueprintAttribute",
+            {"BlueprintId": blueprint_id, "Description": tested_description(description)},
+        )
+        log(f"[tencent/{pair.runtime}] {image_name} passed its boot test and is marked for rollout.")
+        return copies
+
     if not force:
-        for bp in normal_private:
-            if name_matches_release(bp.get("BlueprintName", ""), pair):
-                unchecked = [r for r in dict.fromkeys(copy_regions) if r and r != region]
-                if unchecked:
-                    log(
-                        f"[tencent/{pair.runtime}] {bp.get('BlueprintName')} is already built; not syncing it again "
-                        f"to {', '.join(unchecked)}. Lighthouse does not report which regions an image was synced "
-                        "to, so check those regions and sync by hand if a copy is missing."
-                    )
-                return {
-                    "provider": "tencent-lighthouse",
-                    "region": region,
-                    "runtime": pair.runtime,
-                    "status": "skipped",
-                    "reason": "up_to_date",
-                    "fingerprint": pair.fingerprint,
-                    "cn_version": pair.cn.version,
-                    "global_version": pair.global_.version,
-                    "blueprint_id": bp.get("BlueprintId"),
-                    "image_name": bp.get("BlueprintName"),
-                    "private_blueprint_count": len(normal_private),
-                    "quota_warning": quota_warning,
-                    "unchecked_copy_regions": unchecked,
-                }
+        matching = [bp for bp in normal_private if name_matches_release(bp.get("BlueprintName", ""), pair)]
+        # A forced rebuild leaves several images of one release: the newest is the one that counts.
+        matching.sort(key=lambda bp: bp.get("CreatedTime") or "", reverse=True)
+        if matching:
+            bp = matching[0]
+            name = bp.get("BlueprintName")
+            tested = is_tested_description(bp.get("Description"))
+            copies, missing = [], []
+            if not tested and boot_test and not dry_run:
+                # Built by an earlier run whose test failed or never finished.
+                copies = release_image(bp.get("BlueprintId"), name, bp.get("Description"))
+                tested = True
+            else:
+                # Reported, not repaired: syncing an image on sale would take it out of service meanwhile.
+                copies, missing = _missing_copies(api, region, name, copy_regions)
+            return {
+                "provider": "tencent-lighthouse",
+                "region": region,
+                "runtime": pair.runtime,
+                "status": "skipped",
+                "reason": "up_to_date",
+                "fingerprint": pair.fingerprint,
+                "cn_version": pair.cn.version,
+                "global_version": pair.global_.version,
+                "blueprint_id": bp.get("BlueprintId"),
+                "image_name": name,
+                "boot_test": "passed" if tested else "not_run",
+                "copied_blueprints": copies,
+                "missing_copy_regions": missing,
+                "private_blueprint_count": len(normal_private),
+                "quota_warning": quota_warning,
+            }
 
     image_name = format_image_name(pair, build_date=build_date, existing_names=existing_names)
     description = format_image_description(pair, git_ref=repo_ref)
@@ -481,19 +606,7 @@ def build_tencent_image(
     os_blueprint = base_blueprint_id or api.resolve_ubuntu_2404_blueprint()
 
     log(f"[tencent/{pair.runtime}] Resetting builder {instance_id} to Ubuntu 24.04 ({os_blueprint})...")
-    api.call("lighthouse", "ResetInstance", {"InstanceId": instance_id, "BlueprintId": os_blueprint})
-    _wait_for_instance(
-        api,
-        instance_id,
-        lambda inst: inst.get("InstanceState") == "RUNNING"
-        and inst.get("BlueprintId") == os_blueprint
-        and inst.get("LatestOperationState") == "SUCCESS",
-        timeout_seconds=600,
-        poll_interval=poll_interval,
-        sleep=sleep,
-        monotonic=monotonic,
-        label="ResetInstance",
-    )
+    _reset_builder(api, instance_id, os_blueprint, poll_interval, sleep, monotonic)
 
     log(f"[tencent/{pair.runtime}] Running recipe & arming next-boot seal via TAT...")
     script = build_remote_prepare_script(pair, repo_slug=repo_slug, repo_ref=repo_ref)
@@ -565,29 +678,14 @@ def build_tencent_image(
     if not blueprint_id:
         raise RuntimeError("CreateBlueprint returned no BlueprintId")
 
-    bp_deadline = monotonic() + 1800
-    while True:
-        bp_resp = api.call("lighthouse", "DescribeBlueprints", {"BlueprintIds": [blueprint_id]})
-        bp_set = bp_resp.get("BlueprintSet") or []
-        bp_state = bp_set[0].get("BlueprintState") if bp_set else ""
-        if bp_state == "NORMAL":
-            break
-        if bp_state in {"CREATE_FAILED", "SYNC_FAILED"}:
-            raise RuntimeError(f"Blueprint {blueprint_id} entered failed state: {bp_state}")
-        if monotonic() >= bp_deadline:
-            raise TimeoutError(f"Timed out waiting for blueprint {blueprint_id} to become NORMAL")
-        sleep(poll_interval)
+    _wait_for_blueprint(api, blueprint_id, 1800, poll_interval, sleep, monotonic)
 
-    copied = []
-    targets = [r for r in copy_regions if r and r != region]
-    if targets:
-        log(f"[tencent/{pair.runtime}] Syncing blueprint {blueprint_id} to {', '.join(targets)}...")
-        sync_resp = api.call(
-            "lighthouse",
-            "SyncBlueprint",
-            {"BlueprintId": blueprint_id, "DestinationRegions": targets},
+    if boot_test:
+        copied = release_image(blueprint_id, image_name, description)
+    else:
+        copied = _ensure_copies(
+            api, region, blueprint_id, image_name, copy_regions, pair.runtime, poll_interval, sleep, monotonic, log
         )
-        copied = sync_resp.get("DestinationRegionBlueprintSet") or []
 
     return {
         "provider": "tencent-lighthouse",
@@ -600,6 +698,7 @@ def build_tencent_image(
         "blueprint_id": blueprint_id,
         "image_name": image_name,
         "description": description,
+        "boot_test": "passed" if boot_test else "not_run",
         "copied_blueprints": copied,
         "private_blueprint_count": len(normal_private) + 1,
         "quota_warning": quota_warning,

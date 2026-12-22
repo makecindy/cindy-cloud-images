@@ -49,6 +49,8 @@ class _FakeTencentClient:
         self._handler = handler
         self._private_bps = private_bps or []
         self._base_bp = base_bp
+        self.region = "ap-singapore"
+        self.regional = {}
         self._instance = instance or {
             "InstanceId": "lhins-builder01",
             "InstanceName": "cindy-image-builder-sg",
@@ -58,6 +60,11 @@ class _FakeTencentClient:
             "Tags": [{"Key": "Project", "Value": "CindyImageBuilder"}],
         }
         self.calls = []
+
+    def with_region(self, region):
+        child = _FakeTencentClient(self._handler, private_bps=self.regional.get(region), instance=self._instance)
+        child.region, child.calls = region, self.calls
+        return child
 
     def list_private_blueprints(self):
         return list(self._private_bps)
@@ -114,34 +121,130 @@ class TencentLighthouseTest(unittest.TestCase):
                 "lhins-abc123",
             )
 
-    def test_skips_when_matching_blueprint_already_exists(self):
+    def test_skips_a_tested_blueprint_and_reports_missing_copies_without_syncing_it(self):
         pair = _host_pair()
         existing_name = releases.format_image_name(pair, build_date="261211")
         private_bps = [
             {"BlueprintId": f"lhbp-old{i}", "BlueprintName": f"other-{i}", "BlueprintState": "NORMAL"}
             for i in range(4)
-        ] + [{"BlueprintId": "lhbp-current", "BlueprintName": existing_name, "BlueprintState": "NORMAL"}]
-
+        ] + [
+            {
+                "BlueprintId": "lhbp-current", "BlueprintName": existing_name, "BlueprintState": "NORMAL",
+                "Description": "tested cindy-host v=0.1.160",
+            }
+        ]
         api = _FakeTencentClient(lambda a, p, inst: {}, private_bps=private_bps)
-        result = tl.build_tencent_image(pair, instance_id="lhins-builder01", client=api, log=lambda *_: None)
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["blueprint_id"], "lhbp-current")
-        self.assertIn("free quota is 5", result["quota_warning"])
-        self.assertEqual(result["unchecked_copy_regions"], [])
-        self.assertEqual(api.calls, [])
-
-        logs = []
+        api.regional["ap-tokyo"] = [
+            {"BlueprintId": "lhbp-tokyo", "BlueprintName": existing_name, "BlueprintState": "NORMAL"}
+        ]
         result = tl.build_tencent_image(
             pair,
             instance_id="lhins-builder01",
             copy_regions=["ap-tokyo", "ap-singapore", "ap-tokyo", "ap-hongkong"],
             client=api,
-            log=logs.append,
+            log=lambda *_: None,
         )
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["unchecked_copy_regions"], ["ap-tokyo", "ap-hongkong"])
+        self.assertEqual((result["status"], result["blueprint_id"]), ("skipped", "lhbp-current"))
+        self.assertEqual(result["boot_test"], "passed")
+        self.assertIn("free quota is 5", result["quota_warning"])
+        self.assertEqual(result["missing_copy_regions"], ["ap-hongkong"])
+        self.assertEqual(result["copied_blueprints"], [{"Region": "ap-tokyo", "BlueprintId": "lhbp-tokyo"}])
+        # An image on sale is never synced again: that would take it out of the NORMAL state.
         self.assertEqual(api.calls, [])
-        self.assertIn("ap-tokyo, ap-hongkong", logs[0])
+
+    def _boot_tests(self, description, exit_code=0, **options):
+        """Runs a build that finds the release already built, so only its boot test is left to do."""
+        pair = _host_pair()
+        clock = _Clock()
+        name = releases.format_image_name(pair, build_date="261211")
+        machine = {}
+        scripts = []
+
+        def handler(action, params, inst):
+            if action == "DescribeInstances":
+                return {**inst, **machine}
+            if action == "ResetInstance":
+                machine["BlueprintId"] = params["BlueprintId"]
+                return {}
+            if action == "RunCommand":
+                scripts.append((params["CommandName"], base64.b64decode(params["Content"]).decode()))
+                return {"InvocationId": "inv-test"}
+            if action == "DescribeInvocationTasks":
+                output = base64.b64encode(b"cindy-boot-test: FAILED: Chromium does not run").decode()
+                status = "FAILED" if exit_code else "SUCCESS"
+                return {
+                    "InvocationTaskSet": [
+                        {"TaskStatus": status, "TaskResult": {"ExitCode": exit_code, "Output": output}}
+                    ]
+                }
+            if action == "SyncBlueprint":
+                return {
+                    "DestinationRegionBlueprintSet": [
+                        {"Region": region, "BlueprintId": f"lhbp-{region}"} for region in params["DestinationRegions"]
+                    ]
+                }
+            if action == "DescribeBlueprints":
+                return {"BlueprintSet": [{"BlueprintId": params["BlueprintIds"][0], "BlueprintState": "NORMAL"}]}
+            if action == "ModifyBlueprintAttribute":
+                return {}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        api = _FakeTencentClient(
+            handler,
+            private_bps=[
+                {"BlueprintId": "lhbp-older", "BlueprintName": name, "BlueprintState": "NORMAL",
+                 "Description": "tested old", "CreatedTime": "2026-12-10T02:00:00Z"},
+                {"BlueprintId": "lhbp-built", "BlueprintName": f"{name}-r2", "BlueprintState": "NORMAL",
+                 "Description": description, "CreatedTime": "2026-12-11T02:00:00Z"},
+            ],
+        )
+        run = lambda: tl.build_tencent_image(  # noqa: E731
+            pair, instance_id="lhins-builder01", client=api, poll_interval=1, sleep=clock.sleep,
+            monotonic=clock.now, log=lambda *_: None, **options,
+        )
+        return api, scripts, run
+
+    def test_untested_blueprint_is_tested_in_both_regions_then_copied_then_marked(self):
+        api, scripts, run = self._boot_tests("cindy-host v=0.1.160", copy_regions=["ap-tokyo", "ap-seoul"])
+        result = run()
+        self.assertEqual(result["boot_test"], "passed")
+        self.assertEqual([name for name, _ in scripts], ["cindy-boot-test-host"] * 2)
+        self.assertIn("region=cn\n", scripts[0][1])
+        self.assertIn("region=global\n", scripts[1][1])
+        actions = [action for _, action, _ in api.calls]
+        # A fresh system for each region, started from the image itself.
+        self.assertEqual(
+            [p["BlueprintId"] for _, action, p in api.calls if action == "ResetInstance"], ["lhbp-built"] * 2
+        )
+        # One sync for all regions, and the mark last: cindy-server acts on it at once.
+        self.assertEqual(
+            [p["DestinationRegions"] for _, action, p in api.calls if action == "SyncBlueprint"],
+            [["ap-tokyo", "ap-seoul"]],
+        )
+        self.assertEqual(actions[-1], "ModifyBlueprintAttribute")
+        self.assertEqual(api.calls[-1][2], {"BlueprintId": "lhbp-built", "Description": "tested cindy-host v=0.1.160"})
+
+    def test_failed_boot_test_leaves_the_blueprint_unmarked_and_uncopied(self):
+        api, _, run = self._boot_tests("cindy-host v=0.1.160", exit_code=1, copy_regions=["ap-tokyo"])
+        with self.assertRaises(RuntimeError) as ctx:
+            run()
+        self.assertIn("Chromium does not run", str(ctx.exception))
+        actions = [action for _, action, _ in api.calls]
+        self.assertNotIn("ModifyBlueprintAttribute", actions)
+        self.assertNotIn("SyncBlueprint", actions)
+
+    def test_boot_test_can_be_skipped_and_dry_run_never_starts_one(self):
+        for options in ({"boot_test": False}, {"dry_run": True}):
+            api, _, run = self._boot_tests("cindy-host v=0.1.160", **options)
+            self.assertEqual(run()["boot_test"], "not_run")
+            self.assertEqual(api.calls, [])
+
+    def test_boot_test_refuses_a_user_machine(self):
+        api, _, run = self._boot_tests("cindy-host v=0.1.160")
+        api._instance = {**api._instance, "Tags": [{"Key": "CindyOrder", "Value": "x"}]}
+        with self.assertRaises(RuntimeError):
+            run()
+        self.assertEqual(api.calls, [])
 
     def test_dry_run_does_not_mutate_cloud(self):
         pair = _host_pair()
@@ -163,15 +266,16 @@ class TencentLighthouseTest(unittest.TestCase):
     def test_full_build_lifecycle_with_tat_retry_and_sync(self):
         pair = _host_pair()
         clock = _Clock()
-        state = {"phase": "init", "tat_attempts": 0}
+        state = {"phase": "init", "tat_attempts": 0, "blueprint": None}
 
         def handler(action, params, inst):
             if action == "DescribeInstances":
                 if state["phase"] == "rebooted":
                     return {**inst, "InstanceState": "STOPPED"}
-                return dict(inst)
+                return {**inst, "BlueprintId": state["blueprint"]}
             if action == "ResetInstance":
                 state["phase"] = "reset"
+                state["blueprint"] = params["BlueprintId"]
                 return {"RequestId": "req-reset"}
             if action == "RunCommand":
                 state["tat_attempts"] += 1
@@ -204,6 +308,10 @@ class TencentLighthouseTest(unittest.TestCase):
                         {"Region": "ap-tokyo", "BlueprintId": "lhbp-tokyo123"}
                     ]
                 }
+            if action == "ModifyBlueprintAttribute":
+                self.assertTrue(params["Description"].startswith("tested cindy-host "))
+                self.assertLessEqual(len(params["Description"]), 60)
+                return {}
             raise AssertionError(f"Unexpected action: {action}")
 
         api = _FakeTencentClient(handler)
@@ -221,7 +329,9 @@ class TencentLighthouseTest(unittest.TestCase):
         self.assertEqual(result["status"], "built")
         self.assertEqual(result["blueprint_id"], "lhbp-new123")
         self.assertEqual(result["copied_blueprints"], [{"Region": "ap-tokyo", "BlueprintId": "lhbp-tokyo123"}])
-        self.assertEqual(state["tat_attempts"], 2)
+        self.assertEqual(result["boot_test"], "passed")
+        # One retry while the agent was booting, the build, and a boot test per region.
+        self.assertEqual(state["tat_attempts"], 4)
 
     def test_surfaces_seal_refusal_reason(self):
         pair = _host_pair()

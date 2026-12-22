@@ -79,10 +79,32 @@ class ReleasesTest(unittest.TestCase):
         restored = releases.ReleasePair.from_dict(pair.to_dict())
         self.assertEqual(restored, pair)
 
+        self.assertEqual(len(pair.recipe), 64)
+        other_recipe = {**pair.to_dict(), "recipe": "0" * 64}
+        with self.assertRaises(releases.ReleaseManifestError):
+            releases.ReleasePair.from_dict(other_recipe)
+
         tampered = pair.to_dict()
         tampered["fingerprint"] = "deadbeef"
         with self.assertRaises(releases.ReleaseManifestError):
             releases.ReleasePair.from_dict(tampered)
+
+    def test_recipe_changes_the_fingerprint_but_tests_docs_and_the_updater_do_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("automation/prepare_builder.py", "common/a.py", "host/b.py", "desktop/c.sh"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("1")
+            host, desktop = (releases.recipe_digest(runtime, root) for runtime in ("host", "desktop"))
+            self.assertNotEqual(host, desktop)
+            for name in ("common/test_a.py", "host/README.md", "host/update-host.py", "host/build-update-command.py"):
+                (root / name).write_text("x")
+            self.assertEqual(releases.recipe_digest("host", root), host)
+            (root / "host/b.py").write_text("2")
+            self.assertNotEqual(releases.recipe_digest("host", root), host)
+            self.assertEqual(releases.recipe_digest("desktop", root), desktop)
+            (root / "common/a.py").write_text("2")
+            self.assertNotEqual(releases.recipe_digest("desktop", root), desktop)
 
     def test_fetch_and_validate_host_pair(self):
         manifests = {

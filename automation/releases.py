@@ -24,6 +24,7 @@ import urllib.error
 from urllib.parse import urljoin, urlparse
 import urllib.request
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 REGIONS = ("cn", "global")
 RUNTIMES = ("desktop", "host")
 ARCHES = ("x64", "arm64")
@@ -135,6 +136,8 @@ class ReleasePair:
     cn: object
     global_: object
     fingerprint: str
+    # Digest of the recipe the image is built with (recipe_digest); part of the fingerprint when known.
+    recipe: str = ""
 
     def to_dict(self):
         return {
@@ -144,6 +147,7 @@ class ReleasePair:
             "fingerprint": self.fingerprint,
             "cn": self.cn.to_dict(),
             "global": self.global_.to_dict(),
+            **({"recipe": self.recipe} if self.recipe else {}),
         }
 
     @classmethod
@@ -157,10 +161,11 @@ class ReleasePair:
         release_cls = DesktopRelease if runtime == "desktop" else HostRelease
         cn = release_cls.from_dict(data["cn"])
         gl = release_cls.from_dict(data["global"])
-        expected_fp = compute_fingerprint(runtime, arch, cn, gl)
+        recipe = data.get("recipe", "")
+        expected_fp = compute_fingerprint(runtime, arch, cn, gl, recipe)
         if data.get("fingerprint") != expected_fp:
             raise ReleaseManifestError("Release lock fingerprint mismatch")
-        return cls(runtime=runtime, arch=arch, cn=cn, global_=gl, fingerprint=expected_fp)
+        return cls(runtime=runtime, arch=arch, cn=cn, global_=gl, fingerprint=expected_fp, recipe=recipe)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -277,7 +282,28 @@ def parse_host_manifest(raw, url, region, arch="x64"):
     )
 
 
-def compute_fingerprint(runtime, arch, cn_release, global_release):
+def recipe_digest(runtime, repo_root=REPO_ROOT):
+    """Digest of the files that shape an image of this runtime, so a recipe change builds a new image.
+
+    Tests, documentation and the updater of delivered Hosts never reach an image."""
+    root = Path(repo_root)
+    files = [root / "automation" / "prepare_builder.py"]
+    for part in ("common", runtime):
+        files.extend(path for path in (root / part).rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        name = path.relative_to(root).as_posix()
+        if (
+            path.name.startswith(("test_", "."))
+            or path.suffix in {".md", ".pyc"}
+            or name in {"host/update-host.py", "host/build-update-command.py"}
+        ):
+            continue
+        digest.update(f"{name}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def compute_fingerprint(runtime, arch, cn_release, global_release, recipe=""):
     if runtime == "desktop":
         if cn_release.sha256 == global_release.sha256:
             raise ReleaseManifestError("The cn and global Desktop releases must have distinct digests")
@@ -294,6 +320,8 @@ def compute_fingerprint(runtime, arch, cn_release, global_release):
         )
     else:
         raise ReleaseManifestError(f"Unsupported runtime: {runtime}")
+    if recipe:
+        payload += f":recipe={recipe}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
 
 
@@ -321,13 +349,15 @@ def fetch_release_pair(runtime, arch="x64", cdns=None, fetch_json=_default_fetch
         url = manifest_url(runtime, region, arch=arch, cdns=cdns)
         raw = fetch_json(url)
         resolved[region] = parser(raw, url, region, arch=arch)
-    fp = compute_fingerprint(runtime, arch, resolved["cn"], resolved["global"])
+    recipe = recipe_digest(runtime)
+    fp = compute_fingerprint(runtime, arch, resolved["cn"], resolved["global"], recipe)
     return ReleasePair(
         runtime=runtime,
         arch=arch,
         cn=resolved["cn"],
         global_=resolved["global"],
         fingerprint=fp,
+        recipe=recipe,
     )
 
 

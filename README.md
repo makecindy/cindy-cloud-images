@@ -200,7 +200,7 @@ Early in that boot, after the random seed is refreshed and before cloud-init, ne
 desktop/    Desktop image: installer, first-boot activation and update, XFCE appearance
 host/       Host image: release installer, in-place updater for delivered machines and per-instance keyring setup
 common/     Shared by both images: offline sealing (or sealing in the builder's next boot), the SSH access gate, the region reader, the unused region's removal and the machine status reports
-automation/ Automated image builds: official dual-region manifest resolver/verifier, on-builder prepare script, and Tencent Lighthouse / AWS Lightsail orchestrators
+automation/ Automated image builds: official dual-region manifest resolver/verifier, on-builder prepare script, Tencent Lighthouse / AWS Lightsail orchestrators, and the boot test an image must pass before it rolls out
 scripts/    Local contributor helpers (DCO hook installer and commit checker)
 docs/       Readiness checklist, builder maintenance and automated image build ops guide
 ```

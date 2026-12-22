@@ -53,7 +53,7 @@ jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || github.repository == 'makecindy/cindy-cloud-images'
     runs-on: ${{ fromJSON(vars.IMAGE_BUILDER_RUNNER || '["self-hosted", "cindy-image-builder"]') }}
-    timeout-minutes: 120
+    timeout-minutes: 600
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -17,8 +17,8 @@ flowchart LR
 
 - **密钥只放在运维运行机，绝不进入仓库或目标镜像**：被制镜的 Ubuntu 机器每次都会重置为干净系统并在封存后关机，云 API 密钥只配置在运行工作流的运维控机（Self-Hosted Runner 或独立调度机）上。
 - **公开仓库安全防护**：`.github/workflows/build-images.yml` 只允许 `schedule` 与 `workflow_dispatch` 触发，**不监听 `pull_request`**，配合仓库的 `main-pr-first` 保护规则，确保外部 PR 代码不会被 self-hosted runner 执行。
-- **幂等跳过**：脚本把 `(runtime, arch, cn 版本与摘要, global 版本与摘要)` 计算为 8 位指纹（`fp`）并编入镜像/快照名称（如 `cindy-host-cn-global-0.1.160-261211-a1b2c3d4`，长度严格 `<= 60` 字符，同时满足腾讯云、Lightsail 和交付服务的命名解析规则）。当新加坡构建区已存在相同指纹的可用镜像/快照时自动跳过；如需拉取 Ubuntu/Chrome 更新或配方改动后重打，触发时勾选 `force`（或加 `--force`）。
-- **默认停在验收之前**：默认只在构建区（新加坡）产出镜像/快照并输出构建报告，不自动跨区复制、不自动改交付 IAM、不自动在 Platform 切换线上镜像。
+- **幂等跳过**：脚本把 `(runtime, arch, cn 版本与摘要, global 版本与摘要, 配方摘要)` 计算为 8 位指纹（`fp`）并编入镜像/快照名称（如 `cindy-host-cn-global-0.1.160-261211-a1b2c3d4`，长度严格 `<= 60` 字符，同时满足腾讯云、Lightsail 和交付服务的命名解析规则）。配方摘要覆盖 `common/`、对应的 `host/` 或 `desktop/` 和 `automation/prepare_builder.py`（不含测试、文档和已交付 Host 的更新程序），所以 Cindy 没发新版、只改了配方时也会重新打包。当新加坡构建区已存在相同指纹的可用镜像/快照时自动跳过；如需拉取 Ubuntu/Chrome 更新后重打，触发时勾选 `force`（或加 `--force`）。
+- **开机测试通过后自动上线**：每个新镜像都会真正开机测试，国内版和国际版各一次。通过后复制到腾讯云各开放地区，最后打上「测试通过」标记；cindy-server 只会自动上线带标记的镜像。测试失败的镜像留在构建区，不复制、不打标记、不上线，任务以失败结束，下次运行会重新测试。详见[开机测试与自动上线](#开机测试与自动上线)。
 
 ---
 
@@ -38,11 +38,11 @@ flowchart LR
 | `TENCENT_BUILDER_INSTANCE_ID` | 是（启用腾讯云时） | 专用制镜机实例 ID（如 `lhins-xxxxxxxx`）。脚本会校验并拒绝操作任何带 `DesktopEntitlement` / `CindyOrder` 标签或用户主机命名的实例 |
 | `TENCENT_BUILDER_REGION` | 否 | 构建区，默认 `ap-singapore` |
 | `TENCENT_BASE_BLUEPRINT_ID` | 否 | 重装用的干净 Ubuntu 24.04 系统镜像 ID；留空时自动从 `PURE_OS` 列表中匹配 Ubuntu 24.04 |
-| `TENCENT_COPY_REGIONS` | 否 | 可选，逗号分隔的跨区同步目标地域（如 `ap-tokyo,ap-hongkong`）；默认留空不自动复制。只在新打镜像时同步；镜像已是最新时不会补同步（轻量不返回镜像同步去过哪些地区），构建报告会列出这些地区，需人工核对 |
+| `TENCENT_COPY_REGIONS` | 否 | 逗号分隔的跨区同步目标地域；留空时为 cindy-server 开放的其余 9 个地区，填 `none` 不同步。同步只在打标记之前做一次：腾讯云同步期间源镜像不是正常状态，已上线的镜像不能再同步，缺少的地区只写进构建报告 |
 
 **腾讯云 CAM 子用户最小权限（策略 `CindyImageBuilder`）**：
 - 实例（限定仅允许操作上述制镜机实例）：`lighthouse:DescribeInstances`、`lighthouse:ResetInstance`、`lighthouse:RebootInstances`
-- 镜像：`lighthouse:DescribeBlueprints`、`lighthouse:CreateBlueprint`（如需自动跨区复制则增加 `lighthouse:SyncBlueprint`）
+- 镜像：`lighthouse:DescribeBlueprints`（含各目标地区）、`lighthouse:CreateBlueprint`、`lighthouse:SyncBlueprint`、`lighthouse:ModifyBlueprintAttribute`（写入「测试通过」标记）
 - 自动化助手 TAT（限定仅允许操作上述制镜机实例）：`tat:RunCommand`、`tat:DescribeInvocationTasks`
 - 禁止授予购买/销毁实例、操作其他实例或修改用户主机的权限。
 
@@ -137,6 +137,35 @@ AWS 凭据支持三种配置方式（按以下优先级生效）：
       "Condition": {
         "StringEquals": {
           "aws:ResourceTag/Project": "CindyImageBuilder"
+        }
+      }
+    },
+    {
+      "Sid": "StartTaggedBootTestInstance",
+      "Effect": "Allow",
+      "Action": "lightsail:CreateInstancesFromSnapshot",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-southeast-1",
+          "aws:RequestTag/Project": "CindyImageBuilder"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["Project", "CindyBuilderRuntime"]
+        }
+      }
+    },
+    {
+      "Sid": "MarkTestedSnapshots",
+      "Effect": "Allow",
+      "Action": "lightsail:TagResource",
+      "Resource": "arn:aws:lightsail:ap-southeast-1:<账号ID>:InstanceSnapshot/*",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["CindyBootTest"]
+        },
+        "Null": {
+          "aws:TagKeys": "false"
         }
       }
     },
@@ -260,12 +289,27 @@ WantedBy=timers.target
 
 ---
 
-## 构建完成后的验收与发布
+## 开机测试与自动上线
 
-工作流产出新镜像/快照后，按以下顺序完成上线：
+打包成功只说明配方跑完了。镜像上线前，脚本用它真正开一台机器，国内版和国际版各开一次，以 root 运行 [`automation/boot_test.py`](../automation/boot_test.py) 里的检查：
 
-1. **双区验收**：用新镜像/快照开一次性测试机，分别验证 `cn` 与 `global` 两个区域，完成 [Cindy 交付验收清单](cindy-readiness.md)。
-2. **跨区复制**：核对腾讯云各地区 5 个免费镜像配额后复制（`SyncBlueprint`），或用 AWS Lightsail `CopySnapshot` 复制到目标开放地区。
-3. **更新授权与登记**：
-   - AWS Lightsail 须先将每个地区快照的 ARN 加入交付身份的 `CreateFromApprovedCindyImage` 白名单，再到 Platform「云主机镜像」登记启用。
-   - 保留上一版镜像/快照供新订单回滚；不再使用的旧快照及时清理（详见[制镜机维护](builder-maintenance.md)）。
+| 检查 | Host | 桌面 |
+| --- | --- | --- |
+| 能识别交付写入的区域 | ✓ | ✓ |
+| 机器状态采集程序在运行，并能取到 CPU、内存、磁盘数据 | ✓ | ✓ |
+| Cindy | 该区域的 Host 程序能加载，密钥环能打开 | 激活并装完首次更新后，Cindy 和桌面会话连续运行 1 分钟 |
+| 自带浏览器 | Chromium 在沙箱里渲染页面 | — |
+
+**测不到的**：制镜身份没有订单和开通凭证，所以不包含登录 Cindy、注册设备和向交付服务上报。这些按 [Cindy 交付验收清单](cindy-readiness.md)在正式开出的机器上检查。
+
+- **腾讯云**：用新镜像重装专用制镜机，经自动化助手运行检查，不另外买机器。
+- **AWS**：封存后的镜像不能 SSH 登录，所以用快照开一台临时机器，把检查作为 user data 运行，全部通过才关机；脚本等到它关机即判定通过，超时即失败，最后删除机器。查失败原因时加 `--keep-builder-on-failure` 保留机器。
+
+通过后打上标记，cindy-server 据此识别：腾讯云镜像描述的第一个词为 `tested`，AWS 快照带标签 `CindyBootTest=passed`。**不要手工给没测过的镜像加这个标记。**
+
+之后由 cindy-server 完成：正式服的交付 Worker 在新加坡找到最新的带标记镜像，预检通过后设为当前镜像，再带到其他地区（腾讯云使用已同步好的同名镜像，AWS 由交付 Worker 复制快照）。
+
+- **暂停和回滚**：在 Platform「云主机镜像」页切回旧镜像，自动上线随即暂停，直到有人在该页恢复。
+- **合并即上线**：合入 `main` 的配方改动，会在下一次构建并测试通过后进入正式服的新机器。
+- **旧镜像不会自动删除**：腾讯云每个地区有 5 个免费镜像额度，超出按小时计费。清理前先确认没有订单在用，见[制镜机维护](builder-maintenance.md)。
+- 只想出图、不上线时加 `--skip-boot-test`，镜像不会带标记。
