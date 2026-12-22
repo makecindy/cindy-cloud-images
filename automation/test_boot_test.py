@@ -1,6 +1,8 @@
 import gzip
 import base64
+import os
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -92,7 +94,8 @@ class BootTestScriptTest(unittest.TestCase):
                 free.close()
                 stand_in = base64.b64encode(gzip.compress(body.encode())).decode()
                 machine = subprocess.Popen(
-                    ["sh"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+                    ["sh"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                    start_new_session=True,
                 )
                 try:
                     machine.stdin.write(
@@ -105,6 +108,7 @@ class BootTestScriptTest(unittest.TestCase):
                     machine.stdin.close()
                     if powered_off:
                         self.assertEqual(machine.stdout.read(), "poweroff\n")
+                        self.assertEqual(machine.wait(timeout=10), 0)
                         continue
                     lines = iter(machine.stdout.readline, "stop ssh.socket ssh.service\n")
                     self.assertNotIn("poweroff\n", list(lines))
@@ -116,7 +120,9 @@ class BootTestScriptTest(unittest.TestCase):
                         time.sleep(0.1)
                     self.assertEqual(report, "Cindy [31mis down\ncindy-boot-test: did not pass (desktop/global)")
                 finally:
-                    machine.kill()
+                    # The shell and the reporter it started, which would keep its port open.
+                    if machine.poll() is None:
+                        os.killpg(machine.pid, signal.SIGKILL)
                     machine.wait()
                     machine.stdout.close()
 

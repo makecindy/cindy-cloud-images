@@ -412,6 +412,7 @@ class AwsLightsailTest(unittest.TestCase):
             sleep=clock.sleep,
             monotonic=clock.now,
             log=lambda *_: None,
+            read_report=lambda address: None,
         )
         self.assertEqual(res["status"], "built")
         self.assertEqual(res["size_in_gb"], 80)
