@@ -30,6 +30,11 @@ from automation.tencent_lighthouse import build_tencent_image  # noqa: E402
 
 PROVIDERS = ("tencent", "aws")
 TENCENT_DEFAULT_REGION = "ap-singapore"
+# Every region cindy-server sells Tencent machines in (tencentSites): an image goes on sale in all of them at once.
+TENCENT_COPY_REGIONS = (
+    "ap-hongkong", "ap-tokyo", "ap-seoul", "ap-jakarta", "ap-johorbahru",
+    "na-siliconvalley", "na-ashburn", "sa-saopaulo", "eu-frankfurt",
+)
 DEFAULT_REPO_SLUG = "makecindy/cindy-cloud-images"
 DEFAULT_ENV_FILE = Path("/etc/cindy-image-builder/credentials.env")
 
@@ -76,8 +81,11 @@ def detect_git_ref(repo_root=REPO_ROOT, run=subprocess.run):
     return "main"
 
 
-def parse_csv_regions(raw):
-    if not raw:
+def parse_csv_regions(raw, default=()):
+    """Comma-separated regions; unset or empty is the default, and "none" is no region."""
+    if not (raw or "").strip():
+        return list(default)
+    if raw.strip().lower() == "none":
         return []
     return [item.strip() for item in raw.split(",") if item.strip()]
 
@@ -130,8 +138,8 @@ def render_markdown_summary(report):
                 notes.append(item["quota_warning"])
             if item.get("missing_copy_regions"):
                 notes.append(f"copy missing in: {', '.join(item['missing_copy_regions'])}")
-            if item.get("unchecked_copy_regions"):
-                notes.append(f"copies not checked in: {', '.join(item['unchecked_copy_regions'])}")
+            if item.get("boot_test"):
+                notes.append("boot test passed" if item["boot_test"] == "passed" else "boot test not run: will not roll out by itself")
             if item.get("error"):
                 notes.append(item["error"].splitlines()[0][:160])
             lines.append(
@@ -139,17 +147,16 @@ def render_markdown_summary(report):
                 f"| `{item['status']}` | `{artifact}` | {'; '.join(notes) or '—'} |"
             )
 
-    built_items = [r for r in report["results"] if r.get("status") == "built"]
-    if built_items:
+    if any(r.get("boot_test") == "passed" for r in report["results"]):
         lines.extend(
             [
                 "",
-                "## Next Steps Before Rollout",
+                "## Rollout",
                 "",
-                "1. Boot disposable `cn` and `global` verification clones from each new image/snapshot and complete `docs/cindy-readiness.md`.",
-                "2. Copy verified images/snapshots to target regions (`SyncBlueprint` / `CopySnapshot`) after checking regional quotas.",
-                "3. For AWS Lightsail snapshots, add every snapshot ARN (including copied regions) to the delivery IAM `CreateFromApprovedCindyImage` allowlist **before** activating in Platform.",
-                "4. Register and activate in Platform, keeping the previous image/snapshot for rollback.",
+                "Images whose boot test passed are marked, and cindy-server puts them on sale by itself: first in "
+                "Singapore, then in every other region. To hold an image back, pause the automatic rollout on "
+                "Platform's cloud computer images page. Signing in to Cindy is not part of the boot test: check it on "
+                "a new machine with `docs/cindy-readiness.md`.",
             ]
         )
     return "\n".join(lines) + "\n"
@@ -188,7 +195,7 @@ def execute_build(
         tencent_base_bp = args.tencent_base_blueprint_id or environ.get("TENCENT_BASE_BLUEPRINT_ID", "")
         tencent_repo = args.tencent_repo_slug or environ.get("CINDY_CLOUD_IMAGES_REPO") or DEFAULT_REPO_SLUG
         tencent_ref = args.tencent_repo_ref or environ.get("CINDY_CLOUD_IMAGES_REF") or detect_git_ref()
-        tencent_copy = parse_csv_regions(args.tencent_copy_regions or environ.get("TENCENT_COPY_REGIONS", ""))
+        tencent_copy = parse_csv_regions(args.tencent_copy_regions or environ.get("TENCENT_COPY_REGIONS", ""), TENCENT_COPY_REGIONS)
 
         aws_region = args.aws_region or environ.get("AWS_BUILDER_REGION") or AWS_DEFAULT_REGION
         aws_az = args.aws_az or environ.get("AWS_BUILDER_AZ", "")
@@ -217,6 +224,7 @@ def execute_build(
                             force=args.force,
                             dry_run=args.dry_run,
                             copy_regions=tencent_copy,
+                            boot_test=not args.skip_boot_test,
                             log=log,
                         )
                     elif provider == "aws":
@@ -228,6 +236,7 @@ def execute_build(
                             force=args.force,
                             dry_run=args.dry_run,
                             copy_regions=aws_copy,
+                            boot_test=not args.skip_boot_test,
                             keep_builder_on_failure=args.keep_builder_on_failure,
                             log=log,
                         )
@@ -296,6 +305,11 @@ def build_parser():
     parser.add_argument("--aws-host-bundle", default="")
     parser.add_argument("--aws-desktop-bundle", default="")
     parser.add_argument("--aws-copy-regions", default="")
+    parser.add_argument(
+        "--skip-boot-test",
+        action="store_true",
+        help="Do not start a machine from the image; it is then not marked and never rolls out by itself",
+    )
     parser.add_argument(
         "--keep-builder-on-failure",
         action="store_true",

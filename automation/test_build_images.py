@@ -86,6 +86,9 @@ class BuildImagesCliTest(unittest.TestCase):
 
             def fake_tencent(pair, **kw):
                 self.assertEqual(kw["instance_id"], "lhins-builder01")
+                self.assertIs(kw["boot_test"], True)
+                self.assertEqual(len(kw["copy_regions"]), 9)
+                self.assertNotIn("ap-singapore", kw["copy_regions"])
                 return {
                     "provider": "tencent-lighthouse",
                     "region": "ap-singapore",
@@ -93,6 +96,7 @@ class BuildImagesCliTest(unittest.TestCase):
                     "status": "built",
                     "fingerprint": pair.fingerprint,
                     "blueprint_id": "lhbp-new01",
+                    "boot_test": "passed",
                     "image_name": "cindy-host-cn-global-0.1.160-261211-" + pair.fingerprint,
                 }
 
@@ -114,7 +118,16 @@ class BuildImagesCliTest(unittest.TestCase):
             self.assertEqual(report["results"][1]["status"], "failed")
             self.assertIn("lhbp-new01", markdown)
             self.assertIn("AWS Lightsail quota exceeded", markdown)
-            self.assertIn("CreateFromApprovedCindyImage", markdown)
+            self.assertIn("boot test passed", markdown)
+            self.assertIn("pause the automatic rollout", markdown)
+
+    def test_copy_regions_default_override_and_none(self):
+        default = build_images.TENCENT_COPY_REGIONS
+        # GitHub Actions passes an unset repository variable as an empty string.
+        self.assertEqual(build_images.parse_csv_regions("", default), list(default))
+        self.assertEqual(build_images.parse_csv_regions(" ap-tokyo , ap-seoul", default), ["ap-tokyo", "ap-seoul"])
+        self.assertEqual(build_images.parse_csv_regions("none", default), [])
+        self.assertEqual(build_images.parse_csv_regions(None), [])
 
 
 if __name__ == "__main__":
