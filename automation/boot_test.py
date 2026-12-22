@@ -56,6 +56,27 @@ uid=$(id -u ubuntu)
 systemctl start "user@$uid.service" || fail 'the ubuntu user session does not start'
 runuser -u ubuntu -- env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
   timeout 60 /usr/local/lib/cindy-cloud-host/keyring || fail 'the keyring does not open'
+# The Host itself, started without signing in, on a data directory of its own.
+cd /
+profile=$(runuser -u ubuntu -- mktemp -d /tmp/cindy-boot-test.XXXXXX) || fail 'no directory for the Host'
+host() {
+  local limit=$1; shift
+  runuser -u ubuntu -- env "HOME=$profile/home" "CINDY_HOST_DATA_DIR=$profile" "CINDY_HOST_APP_DATA_DIR=$profile/app-data" \
+    CINDY_HOST_PORT=0 XDT_DEVICE_ID_OVERRIDE=cindy-boot-test \
+    "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+    timeout "$limit" "$release/bin/node" "$release/bin/host.mjs" "$@"
+}
+runuser -u ubuntu -- mkdir "$profile/home"
+host 180 serve >/run/cindy-boot-host.log 2>&1 &
+serving=
+for _ in $(seq 45); do
+  if host 10 status --json 2>/dev/null | python3 -c 'import json, sys
+status = json.load(sys.stdin)
+sys.exit(not (status.get("running") is True and status.get("region") == sys.argv[1]))' "$region" 2>/dev/null; then serving=1; break; fi
+  sleep 2
+done
+[[ -n $serving ]] || { tail -n 20 /run/cindy-boot-host.log; fail 'the Host does not start'; }
+host 30 stop >/dev/null 2>&1
 """
 
 _DESKTOP = r"""
@@ -65,17 +86,23 @@ for _ in $(seq 780); do
   sleep 2
 done
 [[ -e /var/lib/cindy-cloud-desktop/update.done ]] || fail 'the first-boot update did not finish'
-# Cindy of the provisioned region, up for a minute without a break: a crash loop does not count.
-cindy_runs() {
-  local exe
-  for exe in /proc/[0-9]*/exe; do
-    [[ $(readlink "$exe" 2>/dev/null) == "/home/ubuntu/.local/opt/cindy-$region/"* ]] && return 0
+# Cindy of the provisioned region, the same main process for a minute: a crash loop does not count.
+cindy_main() {
+  local dir exe
+  for dir in $(printf '%s\n' /proc/[0-9]* | sort -V); do
+    exe=$(readlink "$dir/exe" 2>/dev/null) || continue
+    [[ $exe == "/home/ubuntu/.local/opt/cindy-$region/"* && $exe != *crashpad* ]] || continue
+    # Electron's helper processes.
+    grep -qz -- '^--type=' "$dir/cmdline" 2>/dev/null && continue
+    echo "${dir#/proc/}"
+    return
   done
-  return 1
 }
-up=0
-for _ in $(seq 60); do
-  if cindy_runs && pgrep -u ubuntu -x xfce4-session >/dev/null; then up=$((up + 1)); else up=0; fi
+main= up=0
+for _ in $(seq 72); do
+  now=$(cindy_main)
+  if [[ -n $now && $now == "$main" ]] && pgrep -u ubuntu -x xfce4-session >/dev/null; then up=$((up + 1)); else up=0; fi
+  main=$now
   (( up == 12 )) && break
   sleep 5
 done

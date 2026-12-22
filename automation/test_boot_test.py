@@ -21,6 +21,27 @@ class BootTestScriptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             boot_test.boot_test_script("host", "eu")
 
+    def test_a_restarting_or_silent_program_does_not_pass(self):
+        # Cindy counts only while one main process stays; the Host must answer for its own region.
+        script = boot_test.boot_test_script("desktop", "cn")
+        loop = script[script.index("main= up=0"):script.index("(( up == 12 )) || fail")]
+        for pids, passed in (("5", True), ("$RANDOM$RANDOM", False), ("", False)):
+            stub = f"cindy_main() {{ echo {pids}; }}\npgrep() {{ :; }}\nsleep() {{ :; }}\n"
+            run = subprocess.run(["bash", "-c", stub + loop + "(( up == 12 ))"])
+            self.assertEqual(run.returncode == 0, passed)
+
+        script = boot_test.boot_test_script("host", "global")
+        loop = script[script.index("serving=\n"):script.index("[[ -n $serving ]] ||")]
+        for status, passed in (
+            ('{"running":true,"region":"global"}', True),
+            ('{"running":true,"region":"cn"}', False),
+            ('{"running":false}', False),
+            ("", False),
+        ):
+            stub = f"region=global\nhost() {{ echo '{status}'; }}\nsleep() {{ :; }}\n"
+            run = subprocess.run(["bash", "-c", stub + loop + "[[ -n $serving ]]"])
+            self.assertEqual(run.returncode == 0, passed, status)
+
     def test_host_release_is_read_from_the_image_runner(self):
         line = next(l for l in boot_test.boot_test_script("host", "global").splitlines() if l.startswith("release=$(sed"))
         digest = "c" * 64
