@@ -12,6 +12,7 @@ images on its own, so a build whose test failed or never ran stays off sale.
 
 import base64
 import gzip
+import socket
 
 from automation.releases import MAX_DESCRIPTION_LEN, REGIONS, RUNTIMES
 
@@ -21,8 +22,15 @@ TESTED_WORD = "tested"
 TESTED_TAG_KEY = "CindyBootTest"
 TESTED_TAG_VALUE = "passed"
 
-# The desktop's first boot may spend up to 20 minutes installing the newest Cindy.
-TEST_TIMEOUTS = {"host": 600, "desktop": 2100}
+# The desktop's first boot may spend up to 20 minutes installing the newest Cindy. The Host reads its programs
+# from a disk that is still being filled from the image.
+TEST_TIMEOUTS = {"host": 1500, "desktop": 2100}
+
+# How a Lightsail machine whose test failed answers: this line, then the end of the test's output, to whoever
+# connects. Port 22 is the one port open on it, in Lightsail and in the image's own firewall.
+REPORT_PORT = 22
+REPORT_HEADER = b"cindy-boot-test-report\n"
+REPORT_BYTES = 8000
 
 _COMMON = r"""
 fail() { printf 'cindy-boot-test: FAILED: %s\n' "$*"; exit 1; }
@@ -50,7 +58,14 @@ release=$(sed -nE "s#^ *${region}\) release=(/opt/cindy-cloud-host/[a-f0-9]{64})
 [[ $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["region"])' "$release/release.json") == "$region" ]] ||
   fail 'the Host release is for another region'
 "$release/bin/node" --check "$release/bin/host.mjs" || fail 'the Host program does not load'
-runuser -u ubuntu -- /usr/local/lib/cindy-cloud-host/check-chromium "${release##*/}" || fail 'Chromium does not run'
+# A machine started from an image fetches each part of its disk when it is first read. Chromium needs hundreds of
+# megabytes to start and the check gives it 10 seconds, so a try may run out of time; the next finds what it read in memory.
+chromium=
+for _ in $(seq 10); do
+  if runuser -u ubuntu -- /usr/local/lib/cindy-cloud-host/check-chromium "${release##*/}" >/run/cindy-boot-chromium.log 2>&1
+  then chromium=1; break; fi
+done
+[[ -n $chromium ]] || { tail -n 20 /run/cindy-boot-chromium.log; fail 'Chromium does not run'; }
 loginctl enable-linger ubuntu || fail 'cannot keep the ubuntu session'
 uid=$(id -u ubuntu)
 systemctl start "user@$uid.service" || fail 'the ubuntu user session does not start'
@@ -67,10 +82,10 @@ host() {
     timeout "$limit" "$release/bin/node" "$release/bin/host.mjs" "$@"
 }
 runuser -u ubuntu -- mkdir "$profile/home"
-host 180 serve >/run/cindy-boot-host.log 2>&1 &
+host 1200 serve >/run/cindy-boot-host.log 2>&1 &
 serving=
 for _ in $(seq 45); do
-  if host 10 status --json 2>/dev/null | python3 -c 'import json, sys
+  if host 20 status --json 2>/dev/null | python3 -c 'import json, sys
 status = json.load(sys.stdin)
 sys.exit(not (status.get("running") is True and status.get("region") == sys.argv[1]))' "$region" 2>/dev/null; then serving=1; break; fi
   sleep 2
@@ -123,17 +138,65 @@ def boot_test_script(runtime, region):
     )
 
 
+# Runs on the test machine, whose SSH server is off by then.
+_REPORTER = f"""
+import socket
+with open("/run/cindy-boot-test.log", "rb") as log:
+    report = {REPORT_HEADER!r} + log.read()[-{REPORT_BYTES}:]
+server = socket.create_server(("", {REPORT_PORT}))
+while True:
+    client, _ = server.accept()
+    try:
+        client.sendall(report)
+    except OSError:
+        pass
+    client.close()
+"""
+
+
 def user_data_script(runtime, region):
     """The test as Lightsail user data. The machine has no SSH login and no agent, so it answers by powering off.
 
+    When the test failed or hangs, it stays on and hands out the test's output instead (see fetch_report).
     cloud-init runs user data with dash; Bash gets the test whole."""
     packed = base64.b64encode(gzip.compress(boot_test_script(runtime, region).encode("utf-8"), 9, mtime=0)).decode("ascii")
     return (
         "#!/bin/sh\nset -eu\n"
         f"test_script=$(printf %s '{packed}' | base64 --decode | gzip -d)\n"
-        "printf '%s\\n' \"$test_script\" | bash\n"
-        "systemctl poweroff\n"
+        f"if printf '%s\\n' \"$test_script\" | timeout {TEST_TIMEOUTS[runtime]} bash >/run/cindy-boot-test.log 2>&1; then\n"
+        "  systemctl poweroff\n"
+        "  exit\n"
+        "fi\n"
+        f"echo 'cindy-boot-test: did not pass ({runtime}/{region})' >>/run/cindy-boot-test.log\n"
+        "cat /run/cindy-boot-test.log\n"
+        "while :; do\n"
+        "  systemctl stop ssh.socket ssh.service || :\n"
+        f"  python3 - <<'PY' || sleep 2{_REPORTER}PY\n"
+        "done\n"
     )
+
+
+def fetch_report(address, connect=socket.create_connection):
+    """The test's output from a machine whose test failed; None while the test is still running.
+
+    Anyone who reaches the machine can read it and anything could answer there, so it only ever fails a test."""
+    received = b""
+    try:
+        with connect((address, REPORT_PORT), timeout=5) as connection:
+            while len(received) < len(REPORT_HEADER) + REPORT_BYTES:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                received += chunk
+                # The SSH server greets with its version and then waits.
+                if not received.startswith(REPORT_HEADER[: len(received)]):
+                    return None
+    except OSError:
+        return None
+    if not received.startswith(REPORT_HEADER):
+        return None
+    text = received[len(REPORT_HEADER) :].decode("utf-8", "replace")
+    return "".join(char for char in text if char == "\n" or char.isprintable()).strip()
 
 
 def is_tested_description(description):
