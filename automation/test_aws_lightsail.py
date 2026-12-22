@@ -185,7 +185,7 @@ class AwsLightsailTest(unittest.TestCase):
             al.build_aws_lightsail_image(pair, copy_regions=["us-east-1"], client=api, log=lambda *_: None)
         self.assertIn("error state", str(ctx.exception))
 
-    def _boot_tests(self, final_state="stopped", **options):
+    def _boot_tests(self, final_state="stopped", read_report=lambda address: None, **options):
         pair = _desktop_pair()
         clock = _Clock()
         name = releases.format_image_name(pair, build_date="261211")
@@ -198,6 +198,8 @@ class AwsLightsailTest(unittest.TestCase):
             if action == "GetInstanceState":
                 seen = states[params["instanceName"]]
                 return {"state": {"name": seen.pop(0) if len(seen) > 1 else seen[0]}}
+            if action == "GetInstance":
+                return {"instance": {"publicIpAddress": "203.0.113.10"}}
             if action in ("DeleteInstance", "TagResource"):
                 return {}
             raise AssertionError(f"Unexpected action: {action}")
@@ -212,7 +214,8 @@ class AwsLightsailTest(unittest.TestCase):
             ],
         )
         run = lambda: al.build_aws_lightsail_image(  # noqa: E731
-            pair, client=api, poll_interval=30, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None, **options
+            pair, client=api, poll_interval=30, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None,
+            read_report=read_report, **options,
         )
         return name, api, run
 
@@ -244,6 +247,24 @@ class AwsLightsailTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             run()
         self.assertNotIn("DeleteInstance", [a for _, a, _ in api.calls])
+
+    def test_machine_that_reports_a_failure_ends_the_test_with_its_reason(self):
+        answers = iter([None, "cindy-boot-test: FAILED: Chromium does not run"])
+        asked = []
+
+        def read_report(address):
+            asked.append(address)
+            return next(answers)
+
+        _, api, run = self._boot_tests(final_state="running", read_report=read_report)
+        with self.assertRaises(RuntimeError) as ctx:
+            run()
+        self.assertIn("did not pass for cn", str(ctx.exception))
+        self.assertIn("Chromium does not run", str(ctx.exception))
+        self.assertEqual(asked, ["203.0.113.10"] * 2)
+        actions = [a for _, a, _ in api.calls]
+        self.assertEqual(actions.count("DeleteInstance"), 1)
+        self.assertNotIn("TagResource", actions)
 
     def test_boot_test_can_be_skipped(self):
         _, api, run = self._boot_tests(boot_test=False)

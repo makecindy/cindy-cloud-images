@@ -37,6 +37,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from automation.boot_test import (  # noqa: E402
     TEST_TIMEOUTS,
+    fetch_report,
     TESTED_TAG_KEY,
     TESTED_TAG_VALUE,
     is_tested_snapshot,
@@ -490,10 +491,14 @@ def _ensure_snapshot_copies(
     return copied, missing
 
 
-def _boot_test(api, snapshot_name, runtime, bundle_id, availability_zone, poll_interval, sleep, monotonic, log, keep=False):
+def _boot_test(
+    api, snapshot_name, runtime, bundle_id, availability_zone, poll_interval, sleep, monotonic, log,
+    keep=False, read_report=fetch_report,
+):
     """Starts a throwaway machine from the snapshot, once per region, and waits for its boot test.
 
-    The test runs as user data and powers the machine off once everything passed (see boot_test.py)."""
+    The test runs as user data and powers the machine off once everything passed; otherwise the machine stays on
+    and hands out the test's output (see boot_test.py)."""
     for region in REGIONS:
         name = f"cindy-builder-test-{runtime}-{region}-{secrets.token_hex(4)}"
         log(f"[aws/{runtime}] Boot test ({region}): starting {name} from {snapshot_name}...")
@@ -514,6 +519,7 @@ def _boot_test(api, snapshot_name, runtime, bundle_id, availability_zone, poll_i
                 },
             )
             started = False
+            address = ""
             # Creating the disk from the snapshot and booting come on top of the test itself.
             deadline = monotonic() + TEST_TIMEOUTS[runtime] + 900
             while True:
@@ -528,10 +534,19 @@ def _boot_test(api, snapshot_name, runtime, bundle_id, availability_zone, poll_i
                 if started and state == "stopped":
                     passed = True
                     break
+                if state == "running":
+                    if not address:
+                        found = api.call("GetInstance", {"instanceName": name}).get("instance") or {}
+                        address = found.get("publicIpAddress") or ""
+                    report = read_report(address) if address else None
+                    if report is not None:
+                        raise RuntimeError(
+                            f"Boot test of {snapshot_name} did not pass for {region}; it stays off sale:\n{report}"
+                        )
                 if monotonic() >= deadline:
                     raise RuntimeError(
                         f"Boot test of {snapshot_name} did not pass for {region} (machine state={state}); it stays off "
-                        "sale. The machine's own log has the reason: rerun with --keep-builder-on-failure to keep it."
+                        "sale. The machine neither powered off nor reported why."
                     )
                 sleep(poll_interval)
         finally:
@@ -567,6 +582,7 @@ def build_aws_lightsail_image(
     sleep=time.sleep,
     monotonic=time.monotonic,
     log=print,
+    read_report=fetch_report,
 ):
     """Orchestrate a full AWS Lightsail snapshot build for one runtime."""
     api = client or LightsailClient(region=region, run=run)
@@ -585,7 +601,7 @@ def build_aws_lightsail_image(
     def run_boot_test(name):
         _boot_test(
             api, name, pair.runtime, selected_bundle, az, poll_interval, sleep, monotonic, log,
-            keep=keep_builder_on_failure,
+            keep=keep_builder_on_failure, read_report=read_report,
         )
 
     if not force:
