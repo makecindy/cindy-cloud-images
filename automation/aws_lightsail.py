@@ -491,6 +491,25 @@ def _ensure_snapshot_copies(
     return copied, missing
 
 
+def _wait_for_instance_deleted(
+    api, instance_name, timeout_seconds=300, poll_interval=5, sleep=time.sleep, monotonic=time.monotonic
+):
+    """Wait until Lightsail reports the instance no longer exists so it stops counting against quotas."""
+    deadline = monotonic() + timeout_seconds
+    while True:
+        try:
+            api.call("GetInstanceState", {"instanceName": instance_name})
+        except LightsailApiError as error:
+            if error.code.rsplit("#", 1)[-1] == "NotFoundException":
+                return
+            raise
+        if monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting for Lightsail instance '{instance_name}' to be deleted within {timeout_seconds}s"
+            )
+        sleep(poll_interval)
+
+
 def _boot_test(
     api, snapshot_name, runtime, bundle_id, availability_zone, poll_interval, sleep, monotonic, log,
     keep=False, read_report=fetch_report,
@@ -502,6 +521,7 @@ def _boot_test(
     for region in REGIONS:
         name = f"cindy-builder-test-{runtime}-{region}-{secrets.token_hex(4)}"
         log(f"[aws/{runtime}] Boot test ({region}): starting {name} from {snapshot_name}...")
+        created = False
         passed = False
         try:
             api.call(
@@ -518,6 +538,7 @@ def _boot_test(
                     ],
                 },
             )
+            created = True
             started = False
             address = ""
             # Creating the disk from the snapshot and booting come on top of the test itself.
@@ -550,11 +571,20 @@ def _boot_test(
                     )
                 sleep(poll_interval)
         finally:
-            if passed or not keep:
+            if created and (passed or not keep):
+                deleted = False
                 try:
                     api.call("DeleteInstance", {"instanceName": name, "forceDeleteAddOns": True})
+                    deleted = True
                 except Exception as cleanup_error:
                     log(f"[aws/{runtime}] Warning: failed to delete {name}: {cleanup_error}")
+                if deleted and passed:
+                    try:
+                        _wait_for_instance_deleted(
+                            api, name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
+                        )
+                    except Exception as wait_error:
+                        log(f"[aws/{runtime}] Warning: timed out waiting for {name} deletion: {wait_error}")
     api.call(
         "TagResource",
         {"resourceName": snapshot_name, "tags": [{"key": TESTED_TAG_KEY, "value": TESTED_TAG_VALUE}]},
@@ -777,6 +807,12 @@ def build_aws_lightsail_image(
             )
             snap = _wait_for_snapshot(
                 api, snapshot_name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
+            )
+            log(f"[aws/{pair.runtime}] Deleting temporary builder {instance_name} before boot test...")
+            api.call("DeleteInstance", {"instanceName": instance_name, "forceDeleteAddOns": True})
+            created_instance = False
+            _wait_for_instance_deleted(
+                api, instance_name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
             )
             if boot_test:
                 run_boot_test(snapshot_name)

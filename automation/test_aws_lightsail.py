@@ -196,11 +196,17 @@ class AwsLightsailTest(unittest.TestCase):
                 states[params["instanceNames"][0]] = ["pending", "running", final_state]
                 return {}
             if action == "GetInstanceState":
-                seen = states[params["instanceName"]]
+                instance_name = params["instanceName"]
+                if instance_name not in states:
+                    raise _not_found()
+                seen = states[instance_name]
                 return {"state": {"name": seen.pop(0) if len(seen) > 1 else seen[0]}}
             if action == "GetInstance":
                 return {"instance": {"publicIpAddress": "203.0.113.10"}}
-            if action in ("DeleteInstance", "TagResource"):
+            if action == "DeleteInstance":
+                states.pop(params["instanceName"], None)
+                return {}
+            if action == "TagResource":
                 return {}
             raise AssertionError(f"Unexpected action: {action}")
 
@@ -336,7 +342,7 @@ class AwsLightsailTest(unittest.TestCase):
     def test_full_build_lifecycle_copies_and_cleans_up_builder(self):
         pair = _desktop_pair()
         clock = _Clock()
-        state = {"rebooted": False}
+        state = {"rebooted": False, "live": set(), "max_live": 0}
 
         def handler(region, action, params):
             if action == "ImportKeyPair":
@@ -346,6 +352,8 @@ class AwsLightsailTest(unittest.TestCase):
                 self.assertEqual(params["blueprintId"], "ubuntu_24_04")
                 self.assertEqual(params["bundleId"], "medium_3_0")
                 self.assertIn({"key": "Project", "value": "CindyImageBuilder"}, params["tags"])
+                state["live"].add(params["instanceNames"][0])
+                state["max_live"] = max(state["max_live"], len(state["live"]))
                 return {}
             if action == "GetInstance":
                 return {"instance": {"state": {"name": "running"}, "publicIpAddress": "203.0.113.10"}}
@@ -355,12 +363,18 @@ class AwsLightsailTest(unittest.TestCase):
                 state["rebooted"] = True
                 return {}
             if action == "GetInstanceState":
-                if params["instanceName"].startswith("cindy-builder-test-"):
+                instance_name = params["instanceName"]
+                if instance_name not in state["live"]:
+                    raise _not_found()
+                if instance_name.startswith("cindy-builder-test-"):
                     return {"state": {"name": state["testing"].pop(0)}}
                 return {"state": {"name": "stopped" if state["rebooted"] else "running"}}
             if action == "CreateInstanceSnapshot":
                 return {}
             if action == "CreateInstancesFromSnapshot":
+                self.assertEqual(state["live"], set())
+                state["live"].add(params["instanceNames"][0])
+                state["max_live"] = max(state["max_live"], len(state["live"]))
                 state["testing"] = ["running", "stopped"]
                 return {}
             if action == "TagResource":
@@ -381,7 +395,10 @@ class AwsLightsailTest(unittest.TestCase):
             if action == "CopySnapshot":
                 state.setdefault("copied", set()).add(region)
                 return {}
-            if action in ("DeleteInstance", "DeleteKeyPair"):
+            if action == "DeleteInstance":
+                state["live"].discard(params["instanceName"])
+                return {}
+            if action == "DeleteKeyPair":
                 return {}
             raise AssertionError(f"Unexpected action: {action}")
 
@@ -419,10 +436,69 @@ class AwsLightsailTest(unittest.TestCase):
         self.assertEqual((res["boot_test"], state["tagged"]), ("passed", res["snapshot_name"]))
         self.assertEqual(len(res["copied_snapshots"]), 1)
         self.assertEqual(res["copied_snapshots"][0]["region"], "ap-northeast-1")
+        self.assertEqual(state["max_live"], 1)
+        self.assertEqual(state["live"], set())
         actions = [a for _, a, _ in api.calls]
         self.assertIn(("ap-northeast-1", "CopySnapshot"), [(r, a) for r, a, _ in api.calls])
         self.assertLess(actions.index("GetInstanceAccessDetails"), actions.index("RebootInstance"))
-        self.assertIn("DeleteInstance", actions)
+        builder_name = next(p["instanceNames"][0] for _, a, p in api.calls if a == "CreateInstances")
+        builder_deletes = [i for i, (_, a, p) in enumerate(api.calls) if a == "DeleteInstance" and p["instanceName"] == builder_name]
+        self.assertEqual(len(builder_deletes), 1)
+        first_boot_test = actions.index("CreateInstancesFromSnapshot")
+        self.assertLess(builder_deletes[0], first_boot_test)
+        self.assertIn("DeleteKeyPair", actions)
+
+    def test_create_failure_does_not_call_delete_instance(self):
+        pair = _desktop_pair()
+        clock = _Clock()
+        existing = releases.format_image_name(pair, build_date="261211")
+        quota_error = al.LightsailApiError(
+            "InvalidInputException", "Sorry, you've reached your maximum limit of Lightsail Instances : 3."
+        )
+
+        # 1. Boot test CreateInstancesFromSnapshot failure must not call DeleteInstance.
+        def boot_fail_handler(region, action, params):
+            if action == "CreateInstancesFromSnapshot":
+                raise quota_error
+            raise AssertionError(f"Unexpected action: {action}")
+
+        boot_api = _FakeLightsailClient(
+            boot_fail_handler,
+            snapshots=[
+                {
+                    "name": existing, "state": "available", "fromBlueprintId": "ubuntu_24_04",
+                    "location": {"regionName": "ap-southeast-1"},
+                }
+            ],
+        )
+        with self.assertRaises(al.LightsailApiError):
+            al.build_aws_lightsail_image(
+                pair, client=boot_api, poll_interval=1, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None
+            )
+        self.assertNotIn("DeleteInstance", [a for _, a, _ in boot_api.calls])
+
+        # 2. Builder CreateInstances failure must not call DeleteInstance, while still deleting the keypair.
+        def builder_fail_handler(region, action, params):
+            if action in ("ImportKeyPair", "DeleteKeyPair"):
+                return {}
+            if action == "CreateInstances":
+                raise quota_error
+            raise AssertionError(f"Unexpected action: {action}")
+
+        def fake_keygen(cmd, **kwargs):
+            key_path = Path(cmd[cmd.index("-f") + 1])
+            key_path.write_text("PRIVATE")
+            Path(f"{key_path}.pub").write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ test@builder\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        builder_api = _FakeLightsailClient(builder_fail_handler)
+        with self.assertRaises(al.LightsailApiError):
+            al.build_aws_lightsail_image(
+                pair, client=builder_api, run=fake_keygen, poll_interval=1, sleep=clock.sleep, monotonic=clock.now,
+                log=lambda *_: None,
+            )
+        actions = [a for _, a, _ in builder_api.calls]
+        self.assertNotIn("DeleteInstance", actions)
         self.assertIn("DeleteKeyPair", actions)
 
     def test_cleanup_runs_when_seal_refuses_image(self):
