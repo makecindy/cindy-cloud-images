@@ -21,6 +21,12 @@
 
 交付引导程序写好区域文件后调用 `activate`。它选中该区域的安装（另一个暂时保留，见下文），以 `ubuntu` 用户运行该安装的 `register-desktop.sh` 注册菜单项和 `cindy://` 链接，并把 XFCE 自启动项和底栏启动器指向它。区域文件无效或该区域的安装不完整时，`activate` 不启动 Cindy 和桌面会话、以状态 1 退出，同时写入 `update.done`，不让任何东西等待；改正后再次激活时，第一次选中区域会清掉这个标记，首次开机更新照常运行。云主机平时没人点「重启以更新」，`activate` 还会在 Cindy 启动前为桌面用户写入 `auto-update-settings.json`，打开空闲时自动安装；文件已存在时不改，用户关掉后保持关闭。国内版写在 `~/.config/Cindy`，国际版写在 `~/.config/CindyGlobal`。
 
+桌面会话启动 XFCE 前，先检查 `gnome-keyring-daemon --unlock` 的退出码，再通过用户会话总线确认默认钥匙环的 `Locked` 为 `false`。解锁和查询分别限时 10 秒和 5 秒。首次失败后依次等 2、4、8 秒再试，四次都失败则以状态码 78 退出，`cindy-cloud-desktop.service` 不自动重启，避免 Cindy 一直等无人处理的解锁弹窗。
+
+每次检查失败只记录固定类别，不记录命令输出或解锁文件内容。`unlock-failed` 和 `unlock-timeout` 表示解锁命令失败或超时。`default-collection-unavailable` 表示无法访问默认钥匙环，`collection-locked` 表示它仍上锁。`secret-service-unavailable`、`session-bus-query-failed`、`status-timeout` 和 `unexpected-lock-state` 分别表示服务不可用、总线查询失败、查询超时和返回格式异常。
+
+首次启动时生成仅机主可读写的解锁文件。保留数据重装要一起还原登录钥匙环和解锁文件。已有登录钥匙环时，解锁文件缺失或为空也会以状态码 78 停止。排查时核对服务退出状态和文件是否成对，保留原文件，不输出文件内容。
+
 镜像里的 Cindy 停在制镜时的版本。为了不让新开的机器先打开旧版、用不了多久又因更新重启，`activate` 选好区域后启动 `cindy-cloud-desktop-update.service`，先装好最新正式版，桌面会话等它结束再启动 Cindy，最多等 20 分钟。它重新校验区域文件，只读取该区域的更新清单，只接受包名为 `cindy`、同架构、版本号与清单一致的 `.deb`，并核对清单给出的 SHA-256，用 APT 装好新包声明的依赖库，再交给选中安装自带的 `install-user.sh --install`；依赖库装不上时保留镜像里的版本；已是最新时不下载、不安装，国际版机器的开机时间与国内版相同。下载停滞、校验不符或开机 10 分钟内没下载完时保留镜像里的版本，之后交给 Cindy 自己更新。安装只在开机 10 分钟内开始，不会被时限打断；安装失败时 `current` 仍指向原来的版本。完成后写入 `/var/lib/cindy-cloud-desktop/update.done`，之后开机不再运行；中途重启时，因为已有 `region.selected` 标记，开机会继续这次检查。封存镜像时会删除这两个标记，原地重装后的新系统盘也会重新检查。
 
 两种镜像都在 Cindy 第一次登录成功后删除没选中的区域，给用户省磁盘。`cindy-cloud-remove-unselected.timer` 开机 2 分钟后起每 2 分钟检查一次：区域文件有效、指定区域的发行包还在，并且 `~ubuntu/.local/state/cindy-cloud/<requestId>/signed-in` 的内容等于 `/etc/cindy-cloud/enrollment.json` 里的 `membershipId`（Cindy 登录成功时写入）时，才删除另一个区域的发行包：桌面版是 `~/.local/opt/cindy-<另一个区域>`（以 `ubuntu` 用户删除），Host 是 `/opt/cindy-cloud-host/<摘要>`（以 root 删除）。登录前和区域文件无效时两套都保留；保留的发行包和用户数据一律不碰。删除失败只记日志、下次再试，不影响 Cindy 启动和注册；删完写入 `/var/lib/cindy-cloud/unselected-removed`，之后开机不再运行。封存时会删除这个标记。

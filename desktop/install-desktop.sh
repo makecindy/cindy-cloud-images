@@ -241,14 +241,69 @@ dbus-update-activation-environment --systemd DISPLAY XAUTHORITY \
   XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION GTK_A11Y LANG LANGUAGE TZ
 state="$HOME/.local/state/cindy-cloud-desktop"
 mkdir -p "$state"
-# Generated separately on every machine. Store beside the desktop user's private state.
-if [[ ! -s "$state/keyring-secret" ]]; then
-  openssl rand -hex 32 | tr -d '\n' > "$state/keyring-secret.new"
-  mv "$state/keyring-secret.new" "$state/keyring-secret"
+# An existing keyring and its unlock file travel together on a home restore.
+# Never generate a replacement for a missing or damaged half of that pair.
+secret="$state/keyring-secret"
+if [[ ! -e $secret && ! -L $secret && ! -e $HOME/.local/share/keyrings/login.keyring ]]; then
+  tmp=$(mktemp "$state/.secret.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  openssl rand -hex 32 | tr -d '\n' > "$tmp"
+  ln -T "$tmp" "$secret"
+  rm -f -- "$tmp"
+  trap - EXIT
 fi
-eval "$(gnome-keyring-daemon --unlock --components=secrets < "$state/keyring-secret")"
-export GNOME_KEYRING_CONTROL
-exec startxfce4
+if [[ ! -f $secret || -L $secret || ! -s $secret || ! -r $secret ]]; then
+  echo 'cindy-cloud-desktop: keyring unlock file unavailable' >&2
+  exit 78
+fi
+
+unlock_keyring() {
+  local settings line locked
+  # Check the command itself. An empty result used to make eval succeed on failure.
+  settings=$(timeout -k 2s 10s gnome-keyring-daemon --unlock --components=secrets 2>/dev/null < "$secret") || {
+    case $? in
+      124|137) keyring_error=unlock-timeout ;;
+      *) keyring_error=unlock-failed ;;
+    esac
+    return 1
+  }
+  while IFS= read -r line; do
+    case $line in
+      GNOME_KEYRING_CONTROL=*) export GNOME_KEYRING_CONTROL="${line#*=}" ;;
+    esac
+  done <<< "$settings"
+
+  # The daemon may already be running but still locked. Only query the collection
+  # status: a request for an item can put up a prompt that nobody can dismiss.
+  # Only log fixed categories. Neither program's output belongs in the journal.
+  if locked=$(timeout -k 2s 5s gdbus call --session --dest org.freedesktop.secrets \
+    --object-path /org/freedesktop/secrets/aliases/default \
+    --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked 2>&1); then
+    case $locked in
+      '(<false>,)') return 0 ;;
+      '(<true>,)') keyring_error=collection-locked ;;
+      *) keyring_error=unexpected-lock-state ;;
+    esac
+  else
+    case "$?:$locked" in
+      124:*|137:*) keyring_error=status-timeout ;;
+      *org.freedesktop.DBus.Error.UnknownObject*|*org.freedesktop.DBus.Error.UnknownMethod*|*org.freedesktop.Secret.Error.NoSuchObject*)
+        keyring_error=default-collection-unavailable ;;
+      *org.freedesktop.DBus.Error.ServiceUnknown*|*org.freedesktop.DBus.Error.NameHasNoOwner*)
+        keyring_error=secret-service-unavailable ;;
+      *) keyring_error=session-bus-query-failed ;;
+    esac
+  fi
+  return 1
+}
+
+for delay in 0 2 4 8; do
+  if (( delay )); then sleep "$delay"; fi
+  if unlock_keyring; then exec startxfce4; fi
+  printf 'cindy-cloud-desktop: keyring check failed (%s)\n' "$keyring_error" >&2
+done
+echo 'cindy-cloud-desktop: keyring not ready after four attempts' >&2
+exit 78
 SESSION
 chmod 755 /usr/local/lib/cindy-cloud-desktop/session
 cat >/usr/local/lib/cindy-cloud-desktop/update <<'UPDATE'
@@ -377,6 +432,8 @@ ConditionUser=ubuntu
 EnvironmentFile=-/etc/cindy-cloud-desktop/defaults
 ExecStart=/usr/local/lib/cindy-cloud-desktop/start
 Restart=always
+# xvfb-run passes through the session exit status. Do not loop on a locked keyring.
+RestartPreventExitStatus=78
 RestartSec=5
 [Install]
 WantedBy=default.target
