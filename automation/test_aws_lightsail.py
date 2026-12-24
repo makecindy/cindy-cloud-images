@@ -501,6 +501,97 @@ class AwsLightsailTest(unittest.TestCase):
         self.assertNotIn("DeleteInstance", actions)
         self.assertIn("DeleteKeyPair", actions)
 
+    def test_boot_test_aborts_before_next_region_if_deletion_not_confirmed(self):
+        pair = _desktop_pair()
+        clock = _Clock()
+        existing = releases.format_image_name(pair, build_date="261211")
+        states = {}
+
+        def handler(region, action, params):
+            if action == "CreateInstancesFromSnapshot":
+                states[params["instanceNames"][0]] = ["running", "stopped"]
+                return {}
+            if action == "GetInstanceState":
+                seen = states[params["instanceName"]]
+                return {"state": {"name": seen.pop(0) if len(seen) > 1 else seen[0]}}
+            if action == "GetInstance":
+                return {"instance": {"publicIpAddress": "203.0.113.10"}}
+            if action == "DeleteInstance":
+                # Simulate AWS accepting DeleteInstance while instance stays visible past timeout.
+                return {}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        api = _FakeLightsailClient(
+            handler,
+            snapshots=[
+                {
+                    "name": existing, "state": "available", "fromBlueprintId": "ubuntu_24_04",
+                    "location": {"regionName": "ap-southeast-1"},
+                }
+            ],
+        )
+        with self.assertRaises(TimeoutError):
+            al.build_aws_lightsail_image(
+                pair, client=api, poll_interval=30, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None,
+                read_report=lambda address: None,
+            )
+        created = [a for _, a, _ in api.calls if a == "CreateInstancesFromSnapshot"]
+        self.assertEqual(len(created), 1)
+        self.assertNotIn("TagResource", [a for _, a, _ in api.calls])
+
+    def test_ambiguous_create_failure_checks_and_cleans_up_if_instance_exists(self):
+        pair = _desktop_pair()
+        clock = _Clock()
+        existing = releases.format_image_name(pair, build_date="261211")
+
+        # 1. Create times out after AWS actually created the instance -> DeleteInstance IS called.
+        def exists_handler(region, action, params):
+            if action == "CreateInstancesFromSnapshot":
+                raise TimeoutError("request timed out after send")
+            if action == "GetInstanceState":
+                return {"state": {"name": "pending"}}
+            if action == "DeleteInstance":
+                return {}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        exists_api = _FakeLightsailClient(
+            exists_handler,
+            snapshots=[
+                {
+                    "name": existing, "state": "available", "fromBlueprintId": "ubuntu_24_04",
+                    "location": {"regionName": "ap-southeast-1"},
+                }
+            ],
+        )
+        with self.assertRaises(TimeoutError):
+            al.build_aws_lightsail_image(
+                pair, client=exists_api, poll_interval=1, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None
+            )
+        self.assertEqual([a for _, a, _ in exists_api.calls], ["CreateInstancesFromSnapshot", "GetInstanceState", "DeleteInstance"])
+
+        # 2. Create times out and AWS never created the instance -> DeleteInstance is skipped.
+        def missing_handler(region, action, params):
+            if action == "CreateInstancesFromSnapshot":
+                raise TimeoutError("request timed out before send")
+            if action == "GetInstanceState":
+                raise _not_found()
+            raise AssertionError(f"Unexpected action: {action}")
+
+        missing_api = _FakeLightsailClient(
+            missing_handler,
+            snapshots=[
+                {
+                    "name": existing, "state": "available", "fromBlueprintId": "ubuntu_24_04",
+                    "location": {"regionName": "ap-southeast-1"},
+                }
+            ],
+        )
+        with self.assertRaises(TimeoutError):
+            al.build_aws_lightsail_image(
+                pair, client=missing_api, poll_interval=1, sleep=clock.sleep, monotonic=clock.now, log=lambda *_: None
+            )
+        self.assertEqual([a for _, a, _ in missing_api.calls], ["CreateInstancesFromSnapshot", "GetInstanceState"])
+
     def test_cleanup_runs_when_seal_refuses_image(self):
         pair = _desktop_pair()
         clock = _Clock()

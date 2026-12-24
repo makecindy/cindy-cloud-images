@@ -491,6 +491,32 @@ def _ensure_snapshot_copies(
     return copied, missing
 
 
+DEFINITE_CREATE_REJECTIONS = {
+    "AccessDeniedException",
+    "InvalidInputException",
+    "InvalidParameterException",
+    "NotFoundException",
+    "UnauthenticatedException",
+}
+
+
+def _is_definite_create_rejection(error):
+    return isinstance(error, LightsailApiError) and (
+        error.code.rsplit("#", 1)[-1] in DEFINITE_CREATE_REJECTIONS
+    )
+
+
+def _instance_exists(api, instance_name):
+    """Return True if Lightsail reports the instance exists, False on NotFoundException."""
+    try:
+        api.call("GetInstanceState", {"instanceName": instance_name})
+        return True
+    except LightsailApiError as error:
+        if error.code.rsplit("#", 1)[-1] == "NotFoundException":
+            return False
+        raise
+
+
 def _wait_for_instance_deleted(
     api, instance_name, timeout_seconds=300, poll_interval=5, sleep=time.sleep, monotonic=time.monotonic
 ):
@@ -522,22 +548,27 @@ def _boot_test(
         name = f"cindy-builder-test-{runtime}-{region}-{secrets.token_hex(4)}"
         log(f"[aws/{runtime}] Boot test ({region}): starting {name} from {snapshot_name}...")
         created = False
+        create_error = None
         passed = False
         try:
-            api.call(
-                "CreateInstancesFromSnapshot",
-                {
-                    "instanceNames": [name],
-                    "availabilityZone": availability_zone,
-                    "instanceSnapshotName": snapshot_name,
-                    "bundleId": bundle_id,
-                    "userData": user_data_script(runtime, region),
-                    "tags": [
-                        {"key": "Project", "value": "CindyImageBuilder"},
-                        {"key": "CindyBuilderRuntime", "value": runtime},
-                    ],
-                },
-            )
+            try:
+                api.call(
+                    "CreateInstancesFromSnapshot",
+                    {
+                        "instanceNames": [name],
+                        "availabilityZone": availability_zone,
+                        "instanceSnapshotName": snapshot_name,
+                        "bundleId": bundle_id,
+                        "userData": user_data_script(runtime, region),
+                        "tags": [
+                            {"key": "Project", "value": "CindyImageBuilder"},
+                            {"key": "CindyBuilderRuntime", "value": runtime},
+                        ],
+                    },
+                )
+            except Exception as error:
+                create_error = error
+                raise
             created = True
             started = False
             address = ""
@@ -571,20 +602,23 @@ def _boot_test(
                     )
                 sleep(poll_interval)
         finally:
-            if created and (passed or not keep):
-                deleted = False
+            should_delete = created
+            if not should_delete and create_error is not None and not _is_definite_create_rejection(create_error):
                 try:
+                    should_delete = _instance_exists(api, name)
+                except Exception as lookup_error:
+                    log(f"[aws/{runtime}] Warning: failed to check whether {name} was created: {lookup_error}")
+            if should_delete and (passed or not keep):
+                if passed:
                     api.call("DeleteInstance", {"instanceName": name, "forceDeleteAddOns": True})
-                    deleted = True
-                except Exception as cleanup_error:
-                    log(f"[aws/{runtime}] Warning: failed to delete {name}: {cleanup_error}")
-                if deleted and passed:
+                    _wait_for_instance_deleted(
+                        api, name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
+                    )
+                else:
                     try:
-                        _wait_for_instance_deleted(
-                            api, name, poll_interval=poll_interval, sleep=sleep, monotonic=monotonic
-                        )
-                    except Exception as wait_error:
-                        log(f"[aws/{runtime}] Warning: timed out waiting for {name} deletion: {wait_error}")
+                        api.call("DeleteInstance", {"instanceName": name, "forceDeleteAddOns": True})
+                    except Exception as cleanup_error:
+                        log(f"[aws/{runtime}] Warning: failed to delete {name}: {cleanup_error}")
     api.call(
         "TagResource",
         {"resourceName": snapshot_name, "tags": [{"key": TESTED_TAG_KEY, "value": TESTED_TAG_VALUE}]},
