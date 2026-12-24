@@ -31,10 +31,12 @@ exec "$@"
 """)
         self.stub("gnome-keyring-daemon", """
 echo unlock >> "$HOME/calls"
+echo untrusted-daemon-detail >&2
 if test -f "$HOME/fail-first"; then
     rm "$HOME/fail-first"
     exit 17
 fi
+if test -f "$HOME/unlock-error"; then exit 17; fi
 if test -f "$HOME/unavailable"; then exit 124; fi
 echo 'GNOME_KEYRING_CONTROL=/run/test/keyring'
 echo 'IGNORED=$(touch "$HOME/unexpected")'
@@ -45,7 +47,16 @@ case "$*" in
   'call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/aliases/default --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked') ;;
   *) exit 5 ;;
 esac
-if test -f "$HOME/no-bus"; then exit 1; fi
+if test -f "$HOME/no-bus"; then echo untrusted-bus-detail >&2; exit 1; fi
+if test -f "$HOME/status-timeout"; then exit 124; fi
+if test -f "$HOME/no-default"; then
+    echo 'GDBus.Error:org.freedesktop.DBus.Error.UnknownObject: untrusted-object-detail' >&2
+    exit 1
+fi
+if test -f "$HOME/no-service"; then
+    echo 'GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: untrusted-service-detail' >&2
+    exit 1
+fi
 if test -f "$HOME/locked"; then echo '(<true>,)'; exit 0; fi
 if test -f "$HOME/bad"; then echo 'unknown'; exit 0; fi
 echo '(<false>,)'
@@ -64,7 +75,7 @@ echo start >> "$HOME/calls"
         script.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         script.chmod(0o755)
 
-    def session(self, expected=0):
+    def session(self, expected=0, errors=None):
         result = subprocess.run(
             ["bash", "-c", SESSION],
             env={"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"},
@@ -73,6 +84,9 @@ echo start >> "$HOME/calls"
         self.assertEqual(result.returncode, expected)
         self.assertFalse((self.home / "unexpected").exists())
         self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"untrusted-", result.stderr)
+        if errors is not None:
+            self.assertEqual(result.stderr.decode().splitlines(), errors)
         return self.calls.read_text().splitlines()
 
     def test_first_boot_creates_private_file_and_starts_only_after_unlock(self):
@@ -83,20 +97,32 @@ echo start >> "$HOME/calls"
     def test_empty_output_from_failed_unlock_does_not_start_desktop(self):
         previous = self.unlock.stat()
         (self.home / "fail-first").touch()
-        self.assertEqual(self.session(), ["unlock", "delay 2", "unlock", "check", "start"])
+        calls = self.session(errors=["cindy-cloud-desktop: keyring check failed (unlock-failed)"])
+        self.assertEqual(calls, ["unlock", "delay 2", "unlock", "check", "start"])
         self.assertEqual(self.unlock.stat().st_ino, previous.st_ino)
         self.assertEqual(self.unlock.stat().st_mtime_ns, previous.st_mtime_ns)
 
     def test_failure_or_locked_collection_stops_instead_of_prompting(self):
-        for problem in ("unavailable", "no-bus", "locked", "bad"):
+        for problem, reason in {
+            "unavailable": "unlock-timeout",
+            "unlock-error": "unlock-failed",
+            "no-bus": "session-bus-query-failed",
+            "no-default": "default-collection-unavailable",
+            "no-service": "secret-service-unavailable",
+            "status-timeout": "status-timeout",
+            "locked": "collection-locked",
+            "bad": "unexpected-lock-state",
+        }.items():
             with self.subTest(problem=problem):
                 self.calls.write_text("")
                 marker = self.home / problem
                 marker.touch()
-                calls = self.session(78)
+                errors = [f"cindy-cloud-desktop: keyring check failed ({reason})"] * 4
+                errors.append("cindy-cloud-desktop: keyring not ready after four attempts")
+                calls = self.session(78, errors=errors)
                 marker.unlink()
                 self.assertEqual(calls.count("unlock"), 4)
-                self.assertEqual(calls.count("check"), 0 if problem == "unavailable" else 4)
+                self.assertEqual(calls.count("check"), 0 if reason.startswith("unlock-") else 4)
                 self.assertNotIn("start", calls)
                 self.assertNotIn("generate", calls)
         unit = INSTALLER.split("cindy-cloud-desktop.service <<'UNIT'\n", 1)[1].split("\nUNIT\n", 1)[0]

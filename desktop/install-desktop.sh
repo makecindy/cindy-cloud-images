@@ -260,8 +260,13 @@ fi
 unlock_keyring() {
   local settings line locked
   # Check the command itself. An empty result used to make eval succeed on failure.
-  settings=$(timeout -k 2s 10s gnome-keyring-daemon --unlock --components=secrets < "$secret" 2>/dev/null) ||
+  settings=$(timeout -k 2s 10s gnome-keyring-daemon --unlock --components=secrets 2>/dev/null < "$secret") || {
+    case $? in
+      124|137) keyring_error=unlock-timeout ;;
+      *) keyring_error=unlock-failed ;;
+    esac
     return 1
+  }
   while IFS= read -r line; do
     case $line in
       GNOME_KEYRING_CONTROL=*) export GNOME_KEYRING_CONTROL="${line#*=}" ;;
@@ -270,16 +275,32 @@ unlock_keyring() {
 
   # The daemon may already be running but still locked. Only query the collection
   # status: a request for an item can put up a prompt that nobody can dismiss.
-  locked=$(timeout -k 2s 5s gdbus call --session --dest org.freedesktop.secrets \
+  # Only log fixed categories. Neither program's output belongs in the journal.
+  if locked=$(timeout -k 2s 5s gdbus call --session --dest org.freedesktop.secrets \
     --object-path /org/freedesktop/secrets/aliases/default \
-    --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked 2>/dev/null) ||
-    return 1
-  [[ $locked == '(<false>,)' ]]
+    --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked 2>&1); then
+    case $locked in
+      '(<false>,)') return 0 ;;
+      '(<true>,)') keyring_error=collection-locked ;;
+      *) keyring_error=unexpected-lock-state ;;
+    esac
+  else
+    case "$?:$locked" in
+      124:*|137:*) keyring_error=status-timeout ;;
+      *org.freedesktop.DBus.Error.UnknownObject*|*org.freedesktop.DBus.Error.UnknownMethod*|*org.freedesktop.Secret.Error.NoSuchObject*)
+        keyring_error=default-collection-unavailable ;;
+      *org.freedesktop.DBus.Error.ServiceUnknown*|*org.freedesktop.DBus.Error.NameHasNoOwner*)
+        keyring_error=secret-service-unavailable ;;
+      *) keyring_error=session-bus-query-failed ;;
+    esac
+  fi
+  return 1
 }
 
 for delay in 0 2 4 8; do
   if (( delay )); then sleep "$delay"; fi
   if unlock_keyring; then exec startxfce4; fi
+  printf 'cindy-cloud-desktop: keyring check failed (%s)\n' "$keyring_error" >&2
 done
 echo 'cindy-cloud-desktop: keyring not ready after four attempts' >&2
 exit 78
