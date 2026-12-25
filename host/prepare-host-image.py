@@ -224,7 +224,7 @@ def write_once(root, path, content, mode, conflict):
     path.chmod(mode)
 
 
-def install(releases, root, arch):
+def install(releases, root, arch, *, history_check=None):
     """releases maps each region to its unpacked release directory and pinned inventory digest."""
     if unselected_release is None:
         raise ValueError("unselected_release.py is required for offline image preparation")
@@ -233,9 +233,13 @@ def install(releases, root, arch):
     digests = {region: releases[region][1] for region in REGIONS}
     if digests["cn"] == digests["global"]:
         raise ValueError("The cn and global Host releases must differ")
+    installed = []
     for region in REGIONS:
         release, expected = releases[region]
-        install_release(release, root, expected, region, arch)
+        installed.append(install_release(release, root, expected, region, arch))
+    # Read only files covered by the verified inventory. Reject before enabling either release.
+    if history_check is not None:
+        history_check(installed)
     for expected in digests.values():
         install_support(root, expected)
     # CPU, memory and disk reports that go on when Cindy is down or the disk is full; idle until provisioned.
@@ -298,6 +302,16 @@ WantedBy=default.target
 """
 
 
+# The Host that first wrote migration 0183 (makecindy/cindy 3cf4b5c1e3).
+# Appending migrations is safe. Changing an applied identity needs explicit review.
+def verify_restore_history(releases):
+    from restore_host import fingerprint, migrations
+    for folder in releases:
+        rows = migrations(folder)
+        if fingerprint(rows[:184]) != "076f3446f6e5f377c11777ea0e6671a1d756fbbbfa0fc9e343d757d09e760319":
+            raise ValueError("Host release does not support the published migration history through 0183")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -342,4 +356,5 @@ if __name__ == "__main__":
         },
         args.root.resolve(),
         args.arch,
+        history_check=verify_restore_history,
     )

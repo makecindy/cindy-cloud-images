@@ -36,7 +36,7 @@
 | **文件与开发** | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq | 随 Host 发行包提供 Node 运行时 |
 | **语言与显示** | 十种界面语言，中日韩字体和 emoji 字体，1600 × 1000 或 1920 × 1080 | 随 Ubuntu 基础环境 |
 | **区域** | 同一镜像服务国内和国际机器，启动交付指定区域的 Cindy，首次登录成功后删除另一个区域的发行包 | 同左 |
-| **Cindy 更新** | 首次开机装上最新正式版，之后空闲时自动安装更新 | 固定为镜像里的版本 |
+| **Cindy 更新** | 首次开机装上最新正式版，之后空闲时自动安装更新 | 默认用内置版，保留数据重装时先检查兼容性 |
 | **机器状态** | 每分钟向交付服务上报 CPU、内存和磁盘，Cindy 停止运行或磁盘写满时照常上报（[见下文](#机器状态上报)） | 同左 |
 | **外观** | Cindy Whisper 壁纸、深色窗口，底栏固定 Cindy、Chrome、文件和终端 | — |
 
@@ -123,7 +123,7 @@ sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
   --global-release "$GLOBAL_RELEASE" --global-inventory-sha256 "$GLOBAL_INVENTORY_SHA256"
 ```
 
-安装脚本先核对每份清单和其中列出的每个文件，以及每个发行包的版本和架构，再把两个发行包并排装到 `/opt/cindy-cloud-host/<摘要>`。服务运行 `/usr/local/lib/cindy-cloud-host/run`，这个属主为 root 的脚本记录了每个区域对应的发行包。每次启动时它读取区域文件，运行该发行包的 `cindy-host login --cloud-guest --region=<区域>`，再运行 `cindy-host serve`；区域文件无效时以非零状态退出，服务启动失败。开机选择区域时不安装任何东西。Host 第一次登录成功后删除另一个区域的发行包（[见上文](#删除没选中的区域)）。在仓库之外运行安装脚本时，要把 `ssh_access_gate.py`、`cloud_metrics.py`、`region.sh`、`unselected_release.py` 和 `remove-unselected.py` 放在它旁边。交付引导程序为机器准备好注册材料、写入区域文件后，启用 `cindy-cloud-host.service`。
+安装脚本先核对每份清单和其中列出的每个文件，以及每个发行包的版本和架构，再把两个发行包并排装到 `/opt/cindy-cloud-host/<摘要>`。服务运行 `/usr/local/lib/cindy-cloud-host/run`，这个属主为 root 的脚本记录了每个区域对应的发行包。每次启动时它读取区域文件，运行该发行包的 `cindy-host login --cloud-guest --region=<区域>`，再运行 `cindy-host serve`；区域文件无效时以非零状态退出，服务启动失败。新购和清空数据重装直接使用内置版本。Host 第一次登录成功后删除另一个区域的发行包（[见上文](#删除没选中的区域)）。在仓库之外运行安装脚本时，要把 `restore_host.py`、`ssh_access_gate.py`、`cloud_metrics.py`、`region.sh`、`unselected_release.py` 和 `remove-unselected.py` 放在它旁边。交付引导程序为机器准备好注册材料、写入区域文件后，启用 `cindy-cloud-host.service`。
 
 安装器还会为两套发行包的 Chromium 各写入只匹配确切可执行文件路径的 AppArmor profile。发布镜像前，在国内版和国际版的一次性克隆机上分别运行 `sudo -u ubuntu /usr/local/lib/cindy-cloud-host/check-chromium "<对应区域发行清单摘要>"`。自检核对对应发行包的 Chromium 动态库和 AppArmor 全局用户命名空间限制，再用发行包内的 Node 和 Playwright，以用户命名空间沙箱打开测试页，在时限内读取文字、截图并关闭浏览器。升级和回滚顺序见[Host Chromium 验收](docs/cindy-readiness.md#host-chromium)。
 
@@ -223,3 +223,9 @@ docs/      交付验收清单、制镜机维护与自动化制镜运维指南
 除非另有说明，本仓库的源代码依据 [Apache License 2.0](LICENSE) 授权。源文件不单独携带许可证头，统一以仓库根目录的 `LICENSE` 为准。本项目的版权信息见 [`NOTICE`](NOTICE)。
 
 Cindy 名称、Logo 和字标，[Cindy Whisper 壁纸](desktop/appearance/cindy-whisper.jpg)，以及 [`.github/assets/`](.github/assets/) 下的图片属于品牌素材，不在根目录 Apache-2.0 的授权范围内。配方安装的软件（如 Ubuntu 软件包、Google Chrome 和 Firefox）保留各自的版权与许可条款。
+
+### 保留数据重装 Host
+
+制镜时核对国内版和国际版截至 0183 的已发布迁移历史。交付服务另行固定并下发 `host/restore_host.py`，已有 x64 镜像也能使用。重装前和主目录恢复后，以 ubuntu 身份只读检查数据库实际迁移记录和运行时清单。内置版不兼容时，用核验过的本地区发行包切换启动入口，无需先绑定设备。没有兼容版本时保留原系统或备份，等待重试。
+
+旧镜像的 systemd 用户服务可能直接指向某个 Host 版本。若 ubuntu 的用户服务管理器正在运行，恢复脚本在报告成功前会让它重新读取配置。即使启动文件已写好，重试时也会再次刷新。管理器尚未运行时，下次启动会读取新配置。按区域选择版本的启动脚本沿用原服务配置，无需刷新。

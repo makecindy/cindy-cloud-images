@@ -60,6 +60,18 @@ class HostImageTest(unittest.TestCase):
         inputs.update(changes)
         return inputs
 
+    def test_history_check_reads_installed_files_before_enabling_the_runner(self):
+        checked = []
+
+        def check(releases):
+            checked.extend(releases)
+            raise ValueError("history mismatch")
+
+        with self.assertRaisesRegex(ValueError, "history mismatch"):
+            image.install(self.inputs(), self.root, "x64", history_check=check)
+        self.assertEqual(set(checked), {self.root / "opt/cindy-cloud-host" / pin for pin in self.pins.values()})
+        self.assertFalse((self.root / image.RUNNER).exists())
+
     def test_verified_releases_are_inert_and_repeatable(self):
         root, pins = self.root, self.pins
         with self.assertRaises(ValueError):
