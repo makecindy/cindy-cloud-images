@@ -298,6 +298,16 @@ WantedBy=default.target
 """
 
 
+# The Host that first wrote migration 0183 (makecindy/cindy 3cf4b5c1e3).
+# Appending migrations is safe. Changing an applied identity needs explicit review.
+def verify_restore_history(releases):
+    from restore_host import fingerprint, migrations
+    for folder in releases:
+        rows = migrations(folder)
+        if fingerprint(rows[:184]) != "076f3446f6e5f377c11777ea0e6671a1d756fbbbfa0fc9e343d757d09e760319":
+            raise ValueError("Host release does not support the published migration history through 0183")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -335,6 +345,7 @@ if __name__ == "__main__":
         parser.error(
             "Run host/install-host-dependencies.sh on the Ubuntu 24.04 image builder first"
         )
+    verify_restore_history([args.cn_release.resolve(), args.global_release.resolve()])
     install(
         {
             "cn": (args.cn_release.resolve(), args.cn_inventory_sha256),

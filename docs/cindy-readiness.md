@@ -12,7 +12,7 @@
 | 文件与开发 | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq | 随 Host 制品提供 Node 运行时，项目工具按任务准备 |
 | 语言与显示 | 交付参数决定初始语言、时区和分辨率。预装中文字体和 emoji 字体 | 随 Ubuntu 基础环境 |
 | 区域 | 同一镜像带国内版和国际版，按交付写入的区域文件启动其一，首次登录成功后删除另一个，见下文 | 每次启动运行区域文件指定的发行包，首次登录成功后删除另一个 |
-| Cindy 更新 | 首次开机装上最新正式版；之后由 Cindy 自己更新，无人值守时空闲安装，见下文 | 固定为镜像里的版本 |
+| Cindy 更新 | 首次开机装上最新正式版；之后由 Cindy 自己更新，无人值守时空闲安装，见下文 | 保留数据重装时检查内置版本与数据库的兼容性 |
 | 机器状态 | `cindy-cloud-metrics.service` 以 root 独立于 Cindy 运行，每分钟上报 CPU、内存、磁盘和 Cindy 进程状态 | 同左 |
 
 一个镜像同时服务国内和国际交付。交付服务只为非国内机器写入区域文件：`(umask 222;printf global>/etc/cindy-cloud/region)`，即内容 `global`（可以有一个换行）、`root:root`、权限 `0444`；国内机器不写，文件不存在按 `cn` 处理。文件存在但内容、属主、权限或类型（如符号链接）不对时不启动 Cindy，并输出原因，绝不改用另一个区域。两种镜像都用 `/usr/local/lib/cindy-cloud/region` 读取它；封存时镜像里不能有这个文件。
@@ -80,3 +80,9 @@ xdg-mime query default x-scheme-handler/https
 xdpyinfo -queryExtensions | grep XTEST
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress
 ```
+
+## Host 跨版本重装验收
+
+- 制镜时检查国内版、国际版两个发行包的 SQL 和脚本历史，允许在已发布历史之后追加迁移。运行 `make test` 覆盖 182 到 183、同序号内容冲突、WAL 和断网。回归只用合成库。
+- 发布前在一次性测试机分别验证国内版和国际版的 AWS 换机、腾讯云原地重装。用含最新迁移的合成库重装到仍在售的上一版镜像，确认先检查后启动、服务绑定和持续在线，重启一次后无需重复安装。
+- 验证下载失败和清单错误时旧机或备份仍可用，恢复网络后重试成功。记录版本、迁移序号、结果，不记录账户、数据库内容或凭证。

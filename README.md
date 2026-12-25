@@ -39,7 +39,7 @@ running, so its owner can hand it work from their own Cindy account right away.
 | **Files and development** | Thunar, Mousepad, a PDF viewer, an archive manager, Git, ripgrep, rsync, curl and jq | A Node runtime ships with the Host release |
 | **Language and display** | Ten interface languages, CJK and emoji fonts, 1600 × 1000 or 1920 × 1080 | The Ubuntu base environment |
 | **Region** | One image serves CN and international machines; the provisioned region's Cindy starts, and the other region's release is deleted after the first sign-in | The same |
-| **Cindy updates** | The newest official Cindy on first boot, then updates install while idle | The release baked into the image |
+| **Cindy updates** | The newest official Cindy on first boot, then updates install while idle | Bundled Host, with a compatibility check before a data-preserving reinstall |
 | **Machine status** | CPU, memory and disk reported to the deployment every minute, also while Cindy is down or the disk is full ([below](#machine-status-reports)) | The same |
 | **Look** | The Cindy Whisper wallpaper, dark window chrome and a bottom panel with Cindy, Chrome, Files and Terminal | — |
 
@@ -86,6 +86,10 @@ One image serves both CN and international deployments. The deployment chooses t
 | Anything else | Cindy does not start, and a message names the problem. The other region is never used instead |
 
 Both images read the file with the same reader, [`common/region.sh`](common/region.sh), installed as `/usr/local/lib/cindy-cloud/region`. The file comes only from provisioning: sealing refuses an image that contains it.
+
+### Restoring an existing Host profile
+
+Keep `host/restore_host.py` next to `prepare-host-image.py`. The image builder checks the migration history through 0183 in both editions. The delivery service pins the guard separately so it also works with existing x64 images. It checks applied SQLite history and the runtime manifest as ubuntu before the original system is released and again before starting the replacement. An incompatible image can use a verified, edition-specific Host archive without an active Device Link. If neither version can safely open the database, the restore waits for a retry with the backup intact. New purchases and clean installs keep the bundled version.
 
 ### Removing the unused region's release
 
