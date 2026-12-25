@@ -248,6 +248,27 @@ profile cindy-host-chromium-{inventory} /opt/cindy-cloud-host/{inventory}/{CHROM
     atomic(path, text.replace(old, inventory), 0o755 if path == RUN else 0o644)
 
 
+def refresh_unit(path):
+    # The region runner changes in place and leaves ExecStart alone. Older units
+    # contain the release path, which a running user manager can still have cached.
+    if path != UNIT:
+        return
+    owner = pwd.getpwnam("ubuntu")
+    manager = subprocess.run(
+        ["/usr/bin/systemctl", "show", f"user@{owner.pw_uid}.service", "--property=ActiveState", "--value"],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    require(manager.returncode == 0 and manager.stdout.strip(), "host-reload")
+    if manager.stdout.strip() in ("inactive", "failed"):
+        return  # The next user manager will read the unit from disk.
+    runtime = f"/run/user/{owner.pw_uid}"
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "--user", "daemon-reload"], cwd="/",
+        user=owner.pw_uid, group=owner.pw_gid, extra_groups=[],
+        env={"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    require(result.returncode == 0, "host-reload")
+
+
 def prepare(plan, restoring):
     edition, pin = plan["edition"], plan["release"]
     inventory = pin["inventorySha256"]
@@ -267,6 +288,8 @@ def prepare(plan, restoring):
             proof = probe(edition, migrations(current))
             if restoring:
                 require(proof == plan["proof"], "host-backup-changed")
+                # A previous attempt may have stopped after writing the unit but before reloading it.
+                refresh_unit(path)
             else:
                 require(version == offered, "host-version")
             return proof
@@ -292,6 +315,7 @@ def prepare(plan, restoring):
                 candidate.rename(target)
             if old != inventory:
                 switch(path, text, old, inventory)
+            refresh_unit(path)
             os.sync()
         return proof
 

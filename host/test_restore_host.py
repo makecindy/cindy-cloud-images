@@ -1,11 +1,14 @@
 """Offline regression of the restore path. No service, credentials or customer databases."""
+import hashlib
 import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import restore_host as guard
@@ -44,6 +47,39 @@ def profile(home, edition, rows, last):
     return db
 
 
+class ImageHistoryTest(unittest.TestCase):
+    def test_published_history_accepts_appends_but_rejects_rewrites_in_either_edition(self):
+        # Identities only, computed independently from makecindy/cindy 3cf4b5c1e3 (v0.1.204-beta).
+        fixture = Path(__file__).with_name("fixtures") / "restore-history-0183.json"
+        rows = json.loads(fixture.read_text())
+        self.assertEqual(len(rows), 184)
+        extended = rows + [[184, "0184_next.sql", "a" * 64, None]]
+        releases = {"cn": rows, "global": extended}
+        with patch.object(guard, "migrations", side_effect=releases.__getitem__):
+            image.verify_restore_history(releases)
+            script = next(i for i, row in enumerate(rows) if row[3])
+            for edition, index, column in (("global", 183, 2), ("cn", script, 3), ("cn", 0, 1)):
+                with self.subTest(edition=edition, index=index, column=column):
+                    changed = [row.copy() for row in releases[edition]]
+                    changed[index][column] = "b" * 64
+                    with patch.dict(releases, {edition: changed}), self.assertRaisesRegex(ValueError, "0183"):
+                        image.verify_restore_history(releases)
+
+    def test_migration_identity_normalizes_both_sql_and_optional_script(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drizzle = root / "resources/drizzle"
+            (drizzle / "scripts").mkdir(parents=True)
+            (drizzle / "0000_create.sql").write_bytes(b"SELECT 1;\r\n")
+            (drizzle / "0001_repair.sql").write_bytes(b"SELECT 2;\n")
+            (drizzle / "scripts/0001_repair.ts").write_bytes(b"export default 1;\r\n")
+            self.assertEqual(guard.migrations(root), [
+                [0, "0000_create.sql", hashlib.sha256(b"SELECT 1;\n").hexdigest(), None],
+                [1, "0001_repair.sql", hashlib.sha256(b"SELECT 2;\n").hexdigest(),
+                 hashlib.sha256(b"export default 1;\n").hexdigest()],
+            ])
+
+
 class HostRestoreTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -60,7 +96,9 @@ class HostRestoreTest(unittest.TestCase):
         guard.BASE.mkdir()
         self.install = patch.object(guard, "atomic", side_effect=self.atomic).start()
         self.addCleanup(patch.stopall)
-        patch.object(guard.subprocess, "run").start()
+        self.run_command = patch.object(guard.subprocess, "run").start()
+        self.owner = SimpleNamespace(pw_uid=1234, pw_gid=1235)
+        patch.object(guard.pwd, "getpwnam", return_value=self.owner).start()
         self.network = patch.object(guard.urllib.request, "build_opener").start()
 
     def replace(self, name, value):
@@ -112,9 +150,50 @@ class HostRestoreTest(unittest.TestCase):
 
     def test_global_old_image_rehearsal(self):
         self.exercise("global")
+        self.assertFalse(any("systemctl" in c.args[0][0] for c in self.run_command.call_args_list))
 
-    def test_legacy_direct_launcher(self):
+    def test_legacy_direct_launcher_before_first_user_session(self):
+        self.run_command.return_value = subprocess.CompletedProcess([], 0, "inactive\n")
         self.exercise("cn", False)
+        commands = [c.args[0] for c in self.run_command.call_args_list]
+        self.assertTrue(any("user@1234.service" in command for command in commands))
+        self.assertFalse(any("--user" in command for command in commands))
+
+    def test_loaded_user_unit_is_reloaded_after_switch_and_retried_on_failure(self):
+        self.setup_pair("cn", dual=False)
+        self.plan["proof"] = guard.prepare(self.plan, False)
+        self.run_command.assert_not_called()
+        attempts = []
+
+        def systemctl(command, **kwargs):
+            if "show" in command:
+                self.assertIn("user@1234.service", command)
+                return subprocess.CompletedProcess(command, 0, "active\n")
+            if "--user" in command:
+                self.assertEqual(command[1:], ["--user", "daemon-reload"])
+                self.assertEqual((kwargs["user"], kwargs["group"]), (1234, 1235))
+                self.assertEqual(kwargs["env"]["XDG_RUNTIME_DIR"], "/run/user/1234")
+                self.assertEqual(guard.active("cn")[2], self.new)
+                attempts.append(command)
+                return subprocess.CompletedProcess(command, 1 if len(attempts) == 1 else 0)
+            self.assertEqual(command[0], "/usr/sbin/apparmor_parser")
+            return subprocess.CompletedProcess(command, 0)
+
+        self.run_command.side_effect = systemctl
+        with self.assertRaisesRegex(guard.Refused, "^host-reload$"):
+            guard.prepare(self.plan, True)
+        self.network.reset_mock()
+        self.assertEqual(guard.prepare(self.plan, True), self.plan["proof"])
+        self.assertEqual(len(attempts), 2)
+        self.network.assert_not_called()
+
+    def test_unknown_manager_state_cannot_report_a_successful_restore(self):
+        self.setup_pair("cn", last=182, dual=False)
+        self.plan["proof"] = guard.inspect_home(self.work, "cn", self.rows)
+        self.run_command.return_value = subprocess.CompletedProcess([], 1, "")
+        with self.assertRaisesRegex(guard.Refused, "^host-reload$"):
+            guard.prepare(self.plan, True)
+        self.install.assert_not_called()
 
     def test_early_installer_missing_inventory_requires_a_verified_archive(self):
         self.setup_pair("cn")

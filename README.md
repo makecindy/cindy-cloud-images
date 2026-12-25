@@ -91,6 +91,8 @@ Both images read the file with the same reader, [`common/region.sh`](common/regi
 
 Keep `host/restore_host.py` next to `prepare-host-image.py`. The image builder checks the migration history through 0183 in both editions. The delivery service pins the guard separately so it also works with existing x64 images. It checks applied SQLite history and the runtime manifest as ubuntu before the original system is released and again before starting the replacement. An incompatible image can use a verified, edition-specific Host archive without an active Device Link. If neither version can safely open the database, the restore waits for a retry with the backup intact. New purchases and clean installs keep the bundled version.
 
+On older images where the systemd user unit names the Host release directly, the restore guard reloads the running ubuntu user manager before reporting success. A retry repeats this step even if the new file is already on disk. If the user manager has not started, it will read the new unit on startup. The regional launcher keeps the same unit and needs no reload.
+
 ### Removing the unused region's release
 
 A machine only ever runs its provisioned region's Cindy. To give the user back the disk space, it deletes the other region's release once Cindy has signed in on it for the first time: `~ubuntu/.local/opt/cindy-<other>` on a Desktop, `/opt/cindy-cloud-host/<digest>` on a Host.
