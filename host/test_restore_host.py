@@ -116,6 +116,20 @@ class HostRestoreTest(unittest.TestCase):
     def test_legacy_direct_launcher(self):
         self.exercise("cn", False)
 
+    def test_early_installer_missing_inventory_requires_a_verified_archive(self):
+        self.setup_pair("cn")
+        (guard.BASE / self.old / guard.INVENTORY).unlink()
+        self.plan["proof"] = guard.prepare(self.plan, False)
+        self.assertFalse((guard.BASE / self.new).exists())
+        self.assertEqual(guard.prepare(self.plan, True), self.plan["proof"])
+        self.assertEqual(guard.active("cn")[2], self.new)
+        (guard.BASE / self.new / guard.INVENTORY).unlink()
+        self.assertEqual(guard.prepare(self.plan, False), self.plan["proof"])
+        self.assertFalse((guard.BASE / self.new / guard.INVENTORY).exists())
+        (guard.BASE / self.new / "bin/host.mjs").write_bytes(b"changed")
+        with self.assertRaisesRegex(guard.Refused, "host-inventory"):
+            guard.prepare(self.plan, False)
+
     def test_no_network_when_image_covers_applied_prefix(self):
         self.setup_pair("cn", 182)
         self.plan["proof"] = guard.inspect_home(self.work, "cn", self.rows)

@@ -151,9 +151,10 @@ def active(edition):
     return path, text, found[0]
 
 
-def verify(folder, inventory, edition, version=None):
-    protected(folder / INVENTORY)
-    manifest = (folder / INVENTORY).read_bytes()
+def verify(folder, inventory, edition, version=None, manifest_folder=None):
+    manifest_file = (manifest_folder or folder) / INVENTORY
+    protected(manifest_file)
+    manifest = manifest_file.read_bytes()
     require(digest(manifest) == inventory, "host-inventory")
     files = json.loads(manifest)
     require({"release.json", "bin/node", "bin/host.mjs", "cindy-host", CHROME} <= files.keys(), "host-inventory")
@@ -175,6 +176,11 @@ def verify(folder, inventory, edition, version=None):
             require(path.stat().st_mode & 0o111, "host-inventory")
         actual.add(name)
     require(actual == set(files), "host-inventory")
+    return metadata(folder, edition, version)
+
+
+def metadata(folder, edition, version=None):
+    protected(folder / "release.json")
     meta = json.loads((folder / "release.json").read_bytes())
     require((meta["region"], meta["arch"], meta["platform"], meta["chromiumExecutable"])
             == (edition, "x64", "linux", CHROME), "host-edition")
@@ -251,9 +257,12 @@ def prepare(plan, restoring):
     path, text, old = active(edition)
     current = BASE / old
     protected(current)
-    version = verify(current, old, edition)
+    # Early offline installers omitted SHA256SUMS.json. Use protected metadata only
+    # to prevent downgrades. Never accept that release without verifying every file.
+    omitted = not (current / INVENTORY).exists()
+    version = metadata(current, edition) if omitted else verify(current, old, edition)
     offered = tuple(map(int, pin["version"].split(".")))
-    if restoring or old == inventory:
+    if not omitted and (restoring or old == inventory):
         try:
             proof = probe(edition, migrations(current))
             if restoring:
@@ -269,14 +278,20 @@ def prepare(plan, restoring):
     protected(target)
     # A preflight never installs, switches or starts anything on the source machine.
     with tempfile.TemporaryDirectory(dir=BASE) as directory:
-        candidate = target if target.exists() else download(pin, Path(directory))
+        candidate = target if (target / INVENTORY).exists() else download(pin, Path(directory))
         verify(candidate, inventory, edition, pin["version"])
+        if candidate != target and target.exists():
+            # Older installation of exactly the selected artifact. Validate it in place
+            # with the downloaded pin. The read-only preflight never repairs source files.
+            verify(target, inventory, edition, pin["version"], manifest_folder=candidate)
+            candidate = target
         proof = probe(edition, migrations(candidate))
         if restoring:
             require(proof == plan["proof"], "host-backup-changed")
             if candidate != target:
                 candidate.rename(target)
-            switch(path, text, old, inventory)
+            if old != inventory:
+                switch(path, text, old, inventory)
             os.sync()
         return proof
 
