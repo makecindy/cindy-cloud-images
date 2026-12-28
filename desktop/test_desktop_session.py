@@ -57,9 +57,30 @@ if test -f "$HOME/no-service"; then
     echo 'GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: untrusted-service-detail' >&2
     exit 1
 fi
-if test -f "$HOME/locked"; then echo '(<true>,)'; exit 0; fi
+if test -f "$HOME/locked" || test -f "$HOME/old-daemon"; then echo '(<true>,)'; exit 0; fi
 if test -f "$HOME/bad"; then echo 'unknown'; exit 0; fi
 echo '(<false>,)'
+""")
+        self.stub("systemctl", """
+test "$*" = '--user stop gnome-keyring-daemon.socket gnome-keyring-daemon.service'
+echo stop-units >> "$HOME/calls"
+echo untrusted-unit-detail >&2
+exit 1
+""")
+        # Only this user's processes with exactly this name. The old daemon answers for the
+        # default collection until the signal named in the file, or for good.
+        self.stub("pkill", f"""
+test "$*" = "$1 -u {os.getuid()} -x gnome-keyring-d"
+echo untrusted-signal-detail >&2
+echo "kill $1" >> "$HOME/calls"
+test -f "$HOME/old-daemon" || exit 1
+if test "$1" = "$(cat "$HOME/old-daemon")"; then rm "$HOME/old-daemon"; fi
+""")
+        self.stub("pgrep", f"""
+test "$*" = "-u {os.getuid()} -x gnome-keyring-d"
+echo untrusted-process-detail >&2
+if test -f "$HOME/pgrep-error"; then exit 3; fi
+test -f "$HOME/old-daemon"
 """)
         self.stub("startxfce4", """
 test "$GNOME_KEYRING_CONTROL" = /run/test/keyring
@@ -79,7 +100,7 @@ echo start >> "$HOME/calls"
         result = subprocess.run(
             ["bash", "-c", SESSION],
             env={"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"},
-            capture_output=True, timeout=5,
+            capture_output=True, timeout=30,
         )
         self.assertEqual(result.returncode, expected)
         self.assertFalse((self.home / "unexpected").exists())
@@ -98,9 +119,50 @@ echo start >> "$HOME/calls"
         previous = self.unlock.stat()
         (self.home / "fail-first").touch()
         calls = self.session(errors=["cindy-cloud-desktop: keyring check failed (unlock-failed)"])
-        self.assertEqual(calls, ["unlock", "delay 2", "unlock", "check", "start"])
+        self.assertEqual(calls, ["unlock", "delay 2", *self.STOPPED, "unlock", "check", "start"])
         self.assertEqual(self.unlock.stat().st_ino, previous.st_ino)
         self.assertEqual(self.unlock.stat().st_mtime_ns, previous.st_mtime_ns)
+
+    # What a retry does before it unlocks again, when the old daemon is gone at once.
+    STOPPED = ["stop-units", "kill -TERM"]
+
+    def test_retry_replaces_a_daemon_that_was_running_before_the_unlock(self):
+        # --unlock leaves that daemon alone, so no number of further unlocks would open it.
+        keyring = self.home / ".local/share/keyrings/login.keyring"
+        keyring.parent.mkdir(parents=True)
+        keyring.write_bytes(b"restored")
+        pair = [(path, path.read_bytes(), path.stat()) for path in (keyring, self.unlock)]
+        locked = ["cindy-cloud-desktop: keyring check failed (collection-locked)"]
+        for signal, stop in {
+            "-TERM": self.STOPPED,
+            "-KILL": [*self.STOPPED, *["delay 0.2"] * 25, "kill -KILL"],
+        }.items():
+            with self.subTest(signal=signal):
+                self.calls.write_text("")
+                (self.home / "old-daemon").write_text(signal)
+                self.assertEqual(self.session(errors=locked),
+                                 ["unlock", "check", "delay 2", *stop, "unlock", "check", "start"])
+        for path, content, before in pair:
+            self.assertEqual(path.read_bytes(), content)
+            self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual([path.name for path in keyring.parent.iterdir()], ["login.keyring"])
+
+    def test_no_second_daemon_while_the_old_one_may_still_run(self):
+        for problem in ("old-daemon", "pgrep-error"):
+            with self.subTest(problem=problem):
+                self.calls.write_text("")
+                (self.home / "locked").touch()
+                marker = self.home / problem
+                marker.touch()
+                calls = self.session(78, errors=[
+                    "cindy-cloud-desktop: keyring check failed (collection-locked)",
+                    *["cindy-cloud-desktop: keyring check failed (old-daemon-running)"] * 3,
+                    "cindy-cloud-desktop: keyring not ready after four attempts",
+                ])
+                marker.unlink()
+                self.assertEqual(calls.count("unlock"), 1)
+                self.assertEqual(calls.count("kill -KILL"), 3)
+                self.assertNotIn("start", calls)
 
     def test_failure_or_locked_collection_stops_instead_of_prompting(self):
         for problem, reason in {
@@ -123,6 +185,10 @@ echo start >> "$HOME/calls"
                 marker.unlink()
                 self.assertEqual(calls.count("unlock"), 4)
                 self.assertEqual(calls.count("check"), 0 if reason.startswith("unlock-") else 4)
+                # Every retry, and only a retry, starts from no daemon at all.
+                self.assertEqual(calls.count("stop-units"), 3)
+                self.assertEqual(calls.count("kill -TERM"), 3)
+                self.assertNotIn("kill -KILL", calls)
                 self.assertNotIn("start", calls)
                 self.assertNotIn("generate", calls)
         unit = INSTALLER.split("cindy-cloud-desktop.service <<'UNIT'\n", 1)[1].split("\nUNIT\n", 1)[0]

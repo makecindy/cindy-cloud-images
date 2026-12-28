@@ -23,7 +23,9 @@
 
 桌面会话启动 XFCE 前，先检查 `gnome-keyring-daemon --unlock` 的退出码，再通过用户会话总线确认默认钥匙环的 `Locked` 为 `false`。解锁和查询分别限时 10 秒和 5 秒。首次失败后依次等 2、4、8 秒再试，四次都失败则以状态码 78 退出，`cindy-cloud-desktop.service` 不自动重启，避免 Cindy 一直等无人处理的解锁弹窗。
 
-每次检查失败只记录固定类别，不记录命令输出或解锁文件内容。`unlock-failed` 和 `unlock-timeout` 表示解锁命令失败或超时。`default-collection-unavailable` 表示无法访问默认钥匙环，`collection-locked` 表示它仍上锁。`secret-service-unavailable`、`session-bus-query-failed`、`status-timeout` 和 `unexpected-lock-state` 分别表示服务不可用、总线查询失败、查询超时和返回格式异常。
+每次重试前先换掉旧的钥匙环进程。`gnome-keyring-daemon --unlock` 不会解锁已在运行的进程，只会另起一个；先启动的那个仍占着总线名称，查询到的一直是它的锁定状态，单纯重试没有用。会话先停掉 `gnome-keyring-daemon` 的用户级 socket 和服务，再向本用户的同名进程发 `TERM`，5 秒内没退出再发 `KILL`，确认都已退出后才重新解锁。这一步不读写钥匙环文件和解锁文件；两者确实不匹配时，四次尝试后照常以 78 停止。
+
+每次检查失败只记录固定类别，不记录命令输出或解锁文件内容。`unlock-failed` 和 `unlock-timeout` 表示解锁命令失败或超时。`default-collection-unavailable` 表示无法访问默认钥匙环，`collection-locked` 表示它仍上锁。`secret-service-unavailable`、`session-bus-query-failed`、`status-timeout` 和 `unexpected-lock-state` 分别表示服务不可用、总线查询失败、查询超时和返回格式异常。`old-daemon-running` 表示旧的钥匙环进程没能结束，这次没有再尝试解锁。
 
 首次启动时生成仅机主可读写的解锁文件。保留数据重装要一起还原登录钥匙环和解锁文件。已有登录钥匙环时，解锁文件缺失或为空也会以状态码 78 停止。排查时核对服务退出状态和文件是否成对，保留原文件，不输出文件内容。
 

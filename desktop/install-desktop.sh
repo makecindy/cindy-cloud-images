@@ -62,7 +62,7 @@ apt-get install -y --no-install-recommends \
   xfce4 xfce4-terminal greybird-gtk-theme papirus-icon-theme \
   mousepad evince file-roller xdg-utils \
   dbus-x11 dbus-user-session libglib2.0-bin xauth xvfb x11-utils xclip xdotool \
-  openssl gnome-keyring libsecret-tools at-spi2-core libxtst6 \
+  openssl gnome-keyring libsecret-tools procps at-spi2-core libxtst6 \
   curl jq ca-certificates gpg gpg-agent libgl1-mesa-dri \
   libarchive-tools desktop-file-utils apparmor \
   fonts-noto-cjk fonts-noto-color-emoji locales tzdata firefox \
@@ -297,9 +297,28 @@ unlock_keyring() {
   return 1
 }
 
+# --unlock never reuses a running daemon. It starts another one, while the first keeps the bus
+# name and answers every check, still locked. So a retry needs all of this user's daemons gone.
+stop_keyring() {
+  local signal
+  # The units go first: their socket or Restart= could bring a daemon back.
+  timeout -k 2s 10s systemctl --user stop gnome-keyring-daemon.socket gnome-keyring-daemon.service >/dev/null 2>&1 || :
+  for signal in TERM KILL; do
+    # The kernel keeps only the first 15 characters of a process name.
+    pkill "-$signal" -u "$UID" -x gnome-keyring-d 2>/dev/null || :
+    for _ in {1..25}; do
+      # Only status 1 means that there is none left.
+      pgrep -u "$UID" -x gnome-keyring-d >/dev/null 2>&1 || (( $? > 1 )) || return 0
+      sleep 0.2
+    done
+  done
+  keyring_error=old-daemon-running
+  return 1
+}
+
 for delay in 0 2 4 8; do
   if (( delay )); then sleep "$delay"; fi
-  if unlock_keyring; then exec startxfce4; fi
+  if { (( ! delay )) || stop_keyring; } && unlock_keyring; then exec startxfce4; fi
   printf 'cindy-cloud-desktop: keyring check failed (%s)\n' "$keyring_error" >&2
 done
 echo 'cindy-cloud-desktop: keyring not ready after four attempts' >&2
