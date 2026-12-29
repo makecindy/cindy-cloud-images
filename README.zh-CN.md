@@ -108,6 +108,7 @@ sudo bash desktop/install-desktop.sh --prepare-image "$CN_SHA256" "$GLOBAL_SHA25
 - **激活。** 交付引导程序先写入区域文件，再调用 `/usr/local/lib/cindy-cloud-desktop/activate`，传入语言、分辨率和时区，例如 `en-US 1920x1080 America/Los_Angeles`，离线写入会话默认值和 `/etc/default/locale`。
 - **区域。** 激活时选中交付指定区域的安装，为它注册菜单项和 `cindy://` 链接，并让 XFCE 自启动项和底栏启动器指向它。另一个安装永远不会启动，Cindy 第一次登录成功后删除（[见上文](#删除没选中的区域)）。区域文件无效时既不启动 Cindy 也不启动桌面会话，以状态 1 退出；改正区域文件后再次激活，仍会运行首次开机更新。
 - **无人值守更新。** 激活时还会打开 Cindy 的「空闲时安装更新」，用户已经自己选过的不改（`cn` 写在 `~/.config/Cindy`，`global` 写在 `~/.config/CindyGlobal`）。用户级安装更新时不弹密码框。
+- **首次启动不提问。** Cindy 连上设备之前没有人能进入云桌面，启动时弹出对话框就会一直停在那里。激活时会写入默认的 Claude Code 和 Codex 目录（同一目录下的 `managed-engine-root.json`），已经选过的不改；机主之后可以在 Cindy 设置里更换。
 - **首次开机。** 选好区域后，激活启动 `cindy-cloud-desktop-update.service`：在桌面会话启动 Cindy 之前，从该区域的 CDN 取得该区域的最新正式版，先用 APT 装好新包声明的依赖库，再交给选中安装的 `install-user.sh` 安装。已是最新时不安装任何东西；下载、依赖库或任何一项校验失败时保留镜像里的版本。
 - **会话。** 桌面会话使用该用户的 systemd 会话总线。启动 XFCE 前会确认默认钥匙环已解锁。每次检查失败只记录错误类别。每次重试前先结束该用户正在运行的钥匙环进程，因为 `--unlock` 只会另起一个进程，不会解锁已在总线上应答的那个。四次尝试都失败时，桌面服务以状态码 78 停止。还原登录钥匙环时须保留原来的解锁文件。
 

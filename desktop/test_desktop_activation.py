@@ -162,14 +162,21 @@ runuser() {
                 self.assertEqual(json.loads(settings.read_text()), {"autoRelaunchOnIdle": True})
                 self.assertEqual(stat.S_IMODE(config_dir.stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+                # Without this file Cindy's first launch waits for someone to pick the engine folder.
+                engine_root = config_dir / "managed-engine-root.json"
+                self.assertEqual(json.loads(engine_root.read_text()), {"root": ""})
+                self.assertEqual(stat.S_IMODE(engine_root.stat().st_mode), 0o600)
                 self.assertEqual(
                     sorted(p.name for p in (self.home / ".config").iterdir()), sorted(["autostart", directory])
                 )
 
                 disabled = '{"autoRelaunchOnIdle": false}\n'
                 settings.write_text(disabled)
+                chosen = '{"root":"/data/engines"}'
+                engine_root.write_text(chosen)
                 self.activate_desktop()
                 self.assertEqual(settings.read_text(), disabled)
+                self.assertEqual(engine_root.read_text(), chosen)
 
     def test_an_invalid_region_never_starts_cindy(self):
         target = self.work / "elsewhere"

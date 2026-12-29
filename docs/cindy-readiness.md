@@ -19,7 +19,7 @@
 
 桌面版用 Cindy 自带的用户级安装布局：制镜时以 `ubuntu` 用户把两个区域的官方 `.deb` 分别装进 `~/.local/opt/cindy-cn` 和 `~/.local/opt/cindy-global`，不再安装系统包。用户级安装由 Cindy 自己原子切换版本，不需要 `pkexec`，所以镜像不再带 `pkexec` 和放行它的 polkit 规则（只有开发版镜像仍沿用系统包和这条规则）。用户级安装没有 setuid 沙箱助手，Ubuntu 24.04 又只允许有 AppArmor 配置的程序创建用户命名空间，所以镜像用 `/etc/apparmor.d/cindy-cloud-desktop` 只为这两个目录下的 `releases/*/Cindy` 放开 `userns`，不加别的权限。
 
-交付引导程序写好区域文件后调用 `activate`。它选中该区域的安装（另一个暂时保留，见下文），以 `ubuntu` 用户运行该安装的 `register-desktop.sh` 注册菜单项和 `cindy://` 链接，并把 XFCE 自启动项和底栏启动器指向它。区域文件无效或该区域的安装不完整时，`activate` 不启动 Cindy 和桌面会话、以状态 1 退出，同时写入 `update.done`，不让任何东西等待；改正后再次激活时，第一次选中区域会清掉这个标记，首次开机更新照常运行。云主机平时没人点「重启以更新」，`activate` 还会在 Cindy 启动前为桌面用户写入 `auto-update-settings.json`，打开空闲时自动安装；文件已存在时不改，用户关掉后保持关闭。国内版写在 `~/.config/Cindy`，国际版写在 `~/.config/CindyGlobal`。
+交付引导程序写好区域文件后调用 `activate`。它选中该区域的安装（另一个暂时保留，见下文），以 `ubuntu` 用户运行该安装的 `register-desktop.sh` 注册菜单项和 `cindy://` 链接，并把 XFCE 自启动项和底栏启动器指向它。区域文件无效或该区域的安装不完整时，`activate` 不启动 Cindy 和桌面会话、以状态 1 退出，同时写入 `update.done`，不让任何东西等待；改正后再次激活时，第一次选中区域会清掉这个标记，首次开机更新照常运行。云主机平时没人点「重启以更新」，`activate` 还会在 Cindy 启动前为桌面用户写入 `auto-update-settings.json`，打开空闲时自动安装；文件已存在时不改，用户关掉后保持关闭。同时写入 `managed-engine-root.json`（内容 `{"root": ""}`，即默认目录），文件已存在时同样不改：没有它时，Cindy 0.1.206 之后的版本首次启动会弹框询问 Claude Code 和 Codex 的下载目录，而设备连上之前没有人能进来点，开通和重装会一直停在「绑定设备」。国内版写在 `~/.config/Cindy`，国际版写在 `~/.config/CindyGlobal`。
 
 桌面会话启动 XFCE 前，先检查 `gnome-keyring-daemon --unlock` 的退出码，再通过用户会话总线确认默认钥匙环的 `Locked` 为 `false`。解锁和查询分别限时 10 秒和 5 秒。首次失败后依次等 2、4、8 秒再试，四次都失败则以状态码 78 退出，`cindy-cloud-desktop.service` 不自动重启，避免 Cindy 一直等无人处理的解锁弹窗。
 
@@ -66,10 +66,11 @@ Chrome 从 Google 的签名 APT 源安装，信任只用于该源。制镜时会
 ## 首次开机验收
 
 - **Host**。从购买者自己的设备列表打开新 Host，让它执行一条命令、创建并回读文件。重启后确认同一个设备身份回到在线状态，已有登录仍可用。`journalctl --user -u cindy-cloud-host` 中登录命令带的 `--region=` 应与交付区域一致。登录成功后几分钟内，`/opt/cindy-cloud-host` 下只剩交付区域的发行包，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个。
+- **无人值守**。新开和重装（清空、保留数据）各一次，全程不连接远程桌面、不点击任何窗口，确认主机自己完成登录并在设备列表里上线。
 - **桌面**。从同账号手机或电脑连接，确认真实画面、点击、滚动、中文输入和双向文本剪贴板。打开一个 PDF、一个 ZIP 和包含中文及 emoji 的网页。重启后重复连接。
 - **桌面外观**。用新建用户配置验证两种交付分辨率下的 Cindy 壁纸、深色窗口和底栏。依次打开 Cindy、Chrome、文件和终端。修改一次主题或壁纸后重启，确认能保留个人设置。
 - **Chrome**。从 Cindy 或终端使用普通 HTTPS 链接打开默认浏览器，检查 Chrome 正常显示真实网页。再用 Cindy 的浏览器工具打开测试页、读取标题、填写表单和下载文件。用 Firefox 再打开同一页作为备用浏览器验收。首次运行出现的浏览器条款由用户处理。
-- **区域与 Cindy 更新**。登录之前 `~/.local/opt` 下两套都在；Cindy 登录成功后几分钟内只剩交付区域的 `cindy-cn` 或 `cindy-global`，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个，`~/.config` 下的用户数据不变。确认 Cindy 进程从它的 `releases/` 下运行且沙箱正常（没有 `--no-sandbox`，启动日志里没有 SUID sandbox 报错）。确认 `~/.config/Cindy/auto-update-settings.json`（国际版为 `CindyGlobal`）内容为 `{"autoRelaunchOnIdle": true}`、权限 600。用 `journalctl -u cindy-cloud-desktop-update` 确认首次开机已检查该区域的更新：清单版本高于镜像时记录装好的版本，否则记录当前已是最新。在「设置 → 关于」里应能看到空闲时自动安装更新的开关，再验收空闲时自动装好新版本。
+- **区域与 Cindy 更新**。登录之前 `~/.local/opt` 下两套都在；Cindy 登录成功后几分钟内只剩交付区域的 `cindy-cn` 或 `cindy-global`，`journalctl -u cindy-cloud-remove-unselected` 记录删掉了另一个，`~/.config` 下的用户数据不变。确认 Cindy 进程从它的 `releases/` 下运行且沙箱正常（没有 `--no-sandbox`，启动日志里没有 SUID sandbox 报错）。确认 `~/.config/Cindy/auto-update-settings.json`（国际版为 `CindyGlobal`）内容为 `{"autoRelaunchOnIdle": true}`、权限 600；同目录的 `managed-engine-root.json` 内容为 `{"root": ""}`、权限 600。用 `journalctl -u cindy-cloud-desktop-update` 确认首次开机已检查该区域的更新：清单版本高于镜像时记录装好的版本，否则记录当前已是最新。在「设置 → 关于」里应能看到空闲时自动安装更新的开关，再验收空闲时自动装好新版本。
 - **权限与隔离**。确认购买者能操作、其他账号访问失败。撤销远程控制后复测。断开后再连接，确认服务恢复和输入状态正常。检查镜像克隆中没有构建账号、浏览器历史、已有设备身份或调试端口。`sudo sshd -T | grep -iE '^(authorizedkeysfile|trustedusercakeys) '` 应输出 `authorizedkeysfile .ssh/cindy-owner-authorized-keys` 和 `trustedusercakeys none`；在 AWS Lightsail 上还要确认控制台的网页 SSH 连不进去。
 - **机器状态上报**。交付后 `systemctl is-active cindy-cloud-metrics` 为 `active`，`/etc/cindy-cloud/metrics.json` 存在，`sudo /usr/local/lib/cindy-cloud-metrics/agent sample` 输出合理的 CPU、内存和磁盘数字，交付服务几分钟内收到样本（AWS 首次上报会先绑定签名密钥，之后 `/var/lib/cindy-cloud-metrics/key.pem` 为 root 所有、权限 600）。再分别验证三种情况下样本仍按分钟到达，且数字能反映问题：停止 Cindy（`cindy.running` 变为 `false`）；以 `ubuntu` 用户写满磁盘（例如 `fallocate -l <剩余空间> ~/fill`；`disk.available` 接近 0）；用 `stress-ng --vm` 占满内存。验收完删掉填充文件。
 - **交付耗时**。记录从开通到设备可用、首次打开桌面和浏览器的耗时。首次可用以用户能连接、完成操作为准。
