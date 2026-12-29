@@ -2,8 +2,8 @@
 """Update Cindy Host on a delivered cloud computer in place, keeping its data and device identity.
 
 Runs as root on the machine. The delivery service sends it through the cloud automation agent when
-the owner asks for an update from their own Cindy. It follows the Host upgrade order in
-docs/cindy-readiness.md:
+the owner asks for an update from their own Cindy, or by itself with --unattended. It follows the
+Host upgrade order in docs/cindy-readiness.md:
 
 1. Download the release archive and check its digest, then install the release next to the running
    one, checking every file against the pinned inventory.
@@ -20,6 +20,10 @@ docs/cindy-readiness.md:
 The update refuses to stop a Host that is running a task unless --force is given, and never replaces a
 newer running release with an older one unless --allow-downgrade is given. --rollback returns
 to the release and data saved by the last update.
+
+With --unattended nobody asked for the update, so it only goes ahead when the Host itself answers that it is
+online and idle. A Host that is signed out or offline is left alone (`not-ready`): it could not prove the new
+release healthy, which needs Device Link, and would be put back for nothing.
 
 Apart from the Host, every run except --rollback also installs (or refreshes) the CPU, memory and disk reports
 (common/cloud_metrics.py) and writes the deployment's --metrics-config, whatever became of the Host update: they
@@ -87,7 +91,37 @@ EXIT = {
     "rolled-back": 5,   # the new release failed; the previous release and data are back
     "failed": 6,        # the previous release did not come back either; needs a person
     "in-progress": 7,   # another update holds the lock
+    "not-ready": 8,     # --unattended only: the Host is not online or does not answer; nothing changed
 }
+
+# Asks the running Host about itself over its own loopback API, run as the service user who owns the API token.
+# Prints only these fields. `busy` is null for a release before 0.1.166, which cannot say, and "unknown" when a
+# release that should know did not answer.
+HOST_REPORT = r"""
+import json, pathlib, sys, urllib.error, urllib.parse, urllib.request
+profile = pathlib.Path(sys.argv[1])
+endpoint = json.loads((profile / "host-endpoint.json").read_text())
+base = urllib.parse.urlsplit(endpoint["baseUrl"])
+if base.scheme != "http" or base.hostname not in ("127.0.0.1", "::1"):
+    raise SystemExit("The Host endpoint is not local")
+headers = {"authorization": "Bearer " + (profile / "host-api-token").read_text().strip(),
+           "x-cindy-host-instance": str(endpoint.get("instanceId") or ""), "content-type": "application/json"}
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def ask(path, body=None):
+    request = urllib.request.Request(f"http://{base.netloc}{path}", data=body, headers=headers)
+    with opener.open(request, timeout=20) as response:
+        return json.loads(response.read())
+health = ask("/health")
+try:
+    busy = ask("/api/relaunch/blocking-activity", b"{}").get("busy")
+    busy = busy if isinstance(busy, bool) else "unknown"
+except urllib.error.HTTPError as error:
+    busy = None if error.code == 404 else "unknown"
+except (OSError, ValueError):
+    busy = "unknown"
+print(json.dumps({"runtime": (health.get("runtime") or {}).get("state"),
+                  "remote": (health.get("remote") or {}).get("status"), "busy": busy}))
+"""
 
 
 class Stop(Exception):
@@ -243,16 +277,40 @@ def busy_processes(m):
     return sorted(names)
 
 
-def refuse_if_busy(m, force):
+def host_report(m, edition):
+    """What the running Host says about itself (HOST_REPORT), or None when it does not answer."""
+    result = m.user(["python3", "-I", "-c", HOST_REPORT, m.path(DATA) / str(edition)], timeout=60)
+    if result.returncode != 0:
+        return None
+    try:
+        report = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def refuse_if_busy(m, force, edition, unattended=False, origin=None):
+    """Ends the run while the Host works: its processes show most tasks, the Host itself knows them all."""
     if force:
         return
+    known = {"from": origin} if origin else {}
     try:
         busy = busy_processes(m)
     except (RuntimeError, OSError) as error:
         raise Stop("not-changed", str(error))
+    report = None if busy else host_report(m, edition)
+    if report and report.get("busy") is True:
+        # A task without a process of its own here, such as one whose engine runs on another device.
+        busy = ["task"]
+    if not busy and unattended:
+        # Before the "unknown" below: a Host that is signed out or failed to start cannot say whether it is busy.
+        if not (report and report.get("runtime") == "ready" and report.get("remote") == "online"):
+            raise Stop("not-ready", "The Host is not online; an unattended update leaves it alone", **known)
+        if report.get("busy") == "unknown":
+            busy = ["unknown"]
     if busy:
         raise Stop("busy", "The Host is running a task; try again when it is idle or force the update",
-                   busy=busy)
+                   busy=busy, **known)
 
 
 def version_key(text):
@@ -589,7 +647,7 @@ def prune(m, keep_releases, keep_backup):
 
 
 def update(m, source, archive_sha256, inventory, force, edition=None, arch=None, version=None,
-           allow_downgrade=False, archive_size=None):
+           allow_downgrade=False, archive_size=None, unattended=False):
     if not DIGEST.fullmatch(archive_sha256) or not DIGEST.fullmatch(inventory):
         raise Stop("not-changed", "Invalid SHA-256")
     if load_state(m).get("phase") == "switching":
@@ -608,13 +666,13 @@ def update(m, source, archive_sha256, inventory, force, edition=None, arch=None,
     if data.is_symlink() or (data.exists() and not data.is_dir()):
         # cp -a would back up the link, not the data it points to.
         raise Stop("not-changed", "~/.config/CindyHost is not a plain directory; it cannot be backed up")
-    refuse_if_busy(m, force)
+    refuse_if_busy(m, force, meta.get("region"), unattended, origin)
     try:
         packages = prepare(m, source, archive_sha256, inventory, edition, arch, origin, allow_downgrade, archive_size)
     except (RuntimeError, OSError, ValueError) as error:
         raise Stop("not-changed", str(error))
     target = describe(m, inventory)
-    refuse_if_busy(m, force)
+    refuse_if_busy(m, force, meta.get("region"), unattended, origin)
 
     log(f"Switching the Host from {origin['version']} to {target['version']}")
     dual_region = b"ExecStart=/usr/local/lib/cindy-cloud-host/run serve" in unit_content
@@ -690,10 +748,10 @@ def rollback(m, force):
     saved_unit = backup / "cindy-cloud-host.service"
     if not m.path(RELEASES).joinpath(previous, "cindy-host").is_file() or not saved_unit.is_file():
         raise Stop("not-changed", "The previous release or its backup is gone")
-    refuse_if_busy(m, force)
+    edition = release_metadata(m, previous).get("region")
+    refuse_if_busy(m, force, edition)
     target = describe(m, previous)
     log(f"Rolling back to {target['version']}; data since the update is kept aside")
-    edition = release_metadata(m, previous).get("region")
     # An update interrupted while backing up never switched the service or touched the data.
     restore = backup if state.get("backupComplete", True) else None
     runner_backup = backup if (backup / RUNNER_BACKUP).is_file() else None
@@ -729,7 +787,10 @@ def main(argv=None, machine=None):
     parser.add_argument("--version", help="version of the offered release; a newer running Host skips the download")
     parser.add_argument("--allow-downgrade", action="store_true",
                         help="install the release even when the running one is newer")
-    parser.add_argument("--force", action="store_true", help="stop the Host even while it runs a task")
+    when = parser.add_mutually_exclusive_group()
+    when.add_argument("--force", action="store_true", help="stop the Host even while it runs a task")
+    when.add_argument("--unattended", action="store_true",
+                      help="nobody asked for this update: go ahead only when the Host answers that it is online and idle")
     parser.add_argument("--rollback", action="store_true", help="return to the release before the last update")
     parser.add_argument("--metrics-config", help="the deployment's metrics.json for the CPU, memory and disk reports")
     args = parser.parse_args(argv)
@@ -757,7 +818,7 @@ def main(argv=None, machine=None):
                 try:
                     report.update(update(m, args.archive, args.archive_sha256, args.inventory_sha256,
                                          args.force, args.edition, args.arch, args.version, args.allow_downgrade,
-                                         args.archive_size))
+                                         args.archive_size, args.unattended))
                 finally:
                     report["metrics"] = ensure_metrics(m, args.metrics_config)
         finally:

@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import hashlib
 import importlib.util
@@ -8,7 +9,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
+import threading
 from tempfile import TemporaryDirectory, mkdtemp
 import unittest
 from unittest.mock import patch
@@ -75,6 +78,9 @@ class FakeSystem:
         self.on_start = {}
         self.chromium_status = 0
         self.extra_processes = []
+        # What the running Host answers; None: it does not answer.
+        self.report = {"runtime": "ready", "remote": "online", "busy": False}
+        self.on_report = lambda: None
         self.missing_packages = set()
         self.apt_status = 0
         self.apt_plan_extra = []
@@ -143,6 +149,12 @@ class FakeSystem:
                 return ok("active\n" if self.running else "inactive\n")
             if action == ["daemon-reload"]:
                 return ok()
+        if argv[:4] == ["python3", "-I", "-c", updater.HOST_REPORT]:
+            assert argv[4] == str(self.root / updater.DATA / "cn"), argv[4]
+            self.on_report()
+            if self.report is None:
+                return subprocess.CompletedProcess(argv, 1, "", "Connection refused")
+            return ok(json.dumps(self.report) + "\n")
         if argv[0].startswith("/opt/cindy-cloud-host/") and argv[1:] == ["status", "--json"]:
             ready = self.running is not None and argv[0].split("/")[3] == self.running
             return ok(json.dumps({"running": ready, "runtime": {"state": "ready"}}) + "\n")
@@ -443,6 +455,7 @@ class UpdateHostTest(unittest.TestCase):
         self.system.write_cgroup()
         status, report = self.run_update("--metrics-config", METRICS_CONFIG)
         self.assertEqual((status, report["result"], report["busy"]), (3, "busy", ["claude"]))
+        self.assertEqual(report["from"]["version"], "0.1.146")
         # The metrics service never stops the Host, so a busy one gets it too.
         self.assertEqual(report["metrics"], "installed")
         self.assertTrue(self.metrics_installed())
@@ -454,6 +467,61 @@ class UpdateHostTest(unittest.TestCase):
         self.system.write_cgroup()
         status, report = self.run_update("--force")
         self.assertEqual((status, report["result"]), (0, "updated"))
+
+    def assert_left_alone(self):
+        self.assertFalse((self.root / updater.RELEASES / self.inventory).exists())
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+        self.assertEqual(self.system.running, OLD)
+
+    def test_task_without_a_process_here_keeps_the_host_running(self):
+        self.system.report["busy"] = True
+        for extra in ([], ["--unattended"]):
+            status, report = self.run_update(*extra)
+            self.assertEqual((status, report["result"], report["busy"]), (3, "busy", ["task"]))
+        self.assert_left_alone()
+        self.assertEqual(self.run_update("--force")[1]["result"], "updated")
+
+    def test_unattended_update_needs_the_host_to_say_it_is_online_and_idle(self):
+        ready = {"runtime": "ready", "remote": "online", "busy": False}
+        for answer, result in [
+            (None, "not-ready"),
+            ({**ready, "remote": "offline"}, "not-ready"),
+            ({**ready, "runtime": "blocked"}, "not-ready"),
+            ({**ready, "busy": "unknown"}, "busy"),
+            # What a signed-out Host, or one whose keyring is locked, really answers.
+            ({"runtime": "error", "remote": "offline", "busy": "unknown"}, "not-ready"),
+        ]:
+            with self.subTest(answer=answer):
+                self.system.report = answer
+                status, report = self.run_update("--unattended")
+                self.assertEqual((status, report["result"]), (updater.EXIT[result], result))
+                self.assertEqual(report["from"]["version"], "0.1.146")
+        self.assert_left_alone()
+        # A release before 0.1.166 cannot say whether it is busy: its processes decide.
+        self.system.report = {**ready, "busy": None}
+        self.assertEqual(self.run_update("--unattended")[1]["result"], "updated")
+
+    def test_owner_update_does_not_need_the_host_to_answer(self):
+        self.system.report = None
+        self.assertEqual(self.run_update()[1]["result"], "updated")
+
+    def test_task_started_during_the_download_keeps_the_host_running(self):
+        asked = []
+
+        def on_report():
+            asked.append(1)
+            self.system.report["busy"] = len(asked) > 1
+
+        self.system.on_report = on_report
+        status, report = self.run_update("--unattended")
+        self.assertEqual((status, report["result"], len(asked)), (3, "busy", 2))
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+        self.assertEqual(self.unit(), OLD_UNIT)
+
+    def test_unattended_never_forces(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_update("--unattended", "--force")
+        self.assertEqual(self.system.calls, [])
 
     def test_archive_with_wrong_digest_changes_nothing(self):
         status, report = self.run_update(archive_sha="0" * 64)
@@ -632,6 +700,64 @@ class UpdateHostTest(unittest.TestCase):
         status, report = self.run_update()
         self.assertEqual((status, report["result"]), (4, "not-changed"))
         self.assertIn("--rollback", report["message"])
+
+
+class HostReportTest(unittest.TestCase):
+    """HOST_REPORT against a local server that answers like the Host's own API."""
+
+    def ask(self, activity, base_url=None, remote="online"):
+        seen = []
+
+        class Host(BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                seen.append((self.path, self.headers["authorization"], self.headers["x-cindy-host-instance"]))
+                self.answer(200, {"runtime": {"state": "ready"}, "remote": {"status": remote}, "account": "private"})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                seen.append((self.path, self.headers["authorization"], self.headers["x-cindy-host-instance"]))
+                self.answer(*activity)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Host)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with TemporaryDirectory() as profile:
+                (Path(profile) / "host-api-token").write_text("placeholder\n")
+                (Path(profile) / "host-endpoint.json").write_text(json.dumps(
+                    {"baseUrl": base_url or f"http://127.0.0.1:{server.server_port}", "instanceId": "one", "pid": 1}))
+                result = subprocess.run([sys.executable, "-I", "-c", updater.HOST_REPORT, profile],
+                                        capture_output=True, text=True, timeout=60,
+                                        env={**os.environ, "http_proxy": "http://127.0.0.1:9"})
+        finally:
+            server.shutdown()
+            server.server_close()
+        return result, seen
+
+    def test_reports_only_readiness_and_activity(self):
+        for activity, busy in [((200, {"busy": True}), True), ((200, {"busy": False}), False),
+                               ((404, {"error": "not_found"}), None), ((409, {"error": "x"}), "unknown"),
+                               ((200, {}), "unknown")]:
+            with self.subTest(activity=activity):
+                result, seen = self.ask(activity)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"runtime": "ready", "remote": "online", "busy": busy})
+                self.assertEqual(seen, [("/health", "Bearer placeholder", "one"),
+                                        ("/api/relaunch/blocking-activity", "Bearer placeholder", "one")])
+
+    def test_sends_the_token_to_the_local_host_only(self):
+        result, seen = self.ask((200, {"busy": False}), base_url="http://192.0.2.1:80")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, seen), ("", []))
 
 
 class UpdateCommandTest(unittest.TestCase):
