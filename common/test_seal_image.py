@@ -144,6 +144,7 @@ class SealImageTest(unittest.TestCase):
                 ".config/CindyGlobal/auto-update-settings.json",
                 ".config/CindyDev/auto-update-settings.json",
                 ".config/google-chrome/Default/History",
+                ".config/systemd/user/cindy-keepalive.service",
                 ".cache/google-chrome/Default/Cache_Data/index",
                 ".pki/nssdb/cert9.db",
                 ".mozilla/firefox/profiles.ini",

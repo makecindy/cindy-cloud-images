@@ -22,9 +22,10 @@ TESTED_WORD = "tested"
 TESTED_TAG_KEY = "CindyBootTest"
 TESTED_TAG_VALUE = "passed"
 
-# The desktop's first boot may spend up to 20 minutes installing the newest Cindy. The Host reads its programs
-# from a disk that is still being filled from the image.
-TEST_TIMEOUTS = {"host": 1500, "desktop": 2100}
+# The desktop's first boot may spend up to 20 minutes installing the newest Cindy, and Cindy gets 5 minutes to
+# come back after the test stopped it. The Host reads its programs from a disk that is still being filled from
+# the image.
+TEST_TIMEOUTS = {"host": 1500, "desktop": 2400}
 
 # How a Lightsail machine whose test failed answers: this line, then the end of the test's output, to whoever
 # connects. Port 22 is the one port open on it, in Lightsail and in the image's own firewall.
@@ -122,6 +123,18 @@ for _ in $(seq 72); do
   sleep 5
 done
 (( up == 12 )) || fail 'Cindy or the desktop session did not stay up'
+# Nobody can open Cindy on a cloud desktop, so it must come back by itself. Older releases cannot do that.
+if [[ -f /home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh ]]; then
+  stopped=$main
+  kill -KILL "$stopped"
+  back=
+  for _ in $(seq 60); do
+    sleep 5
+    main=$(cindy_main)
+    if [[ -n $main && $main != "$stopped" ]]; then back=1; break; fi
+  done
+  [[ -n $back ]] || fail 'Cindy did not come back after it stopped'
+fi
 """
 
 
