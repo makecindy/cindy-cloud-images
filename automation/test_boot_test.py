@@ -49,6 +49,28 @@ class BootTestScriptTest(unittest.TestCase):
             run = subprocess.run(["bash", "-c", stub + loop + "[[ -n $serving ]]"])
             self.assertEqual(run.returncode == 0, passed, status)
 
+    def test_cindy_must_come_back_after_it_stopped(self):
+        script = boot_test.boot_test_script("desktop", "cn")
+        start = script.index("if [[ -f /home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh ]]")
+        block = script[start:script.index("\nfi\n", start) + 4]
+        with tempfile.TemporaryDirectory() as work:
+            shipped = Path(work, "cloud-keepalive.sh")
+            block = block.replace(
+                "/home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh", str(shipped)
+            )
+            for ships, after, passed in ((False, "", True), (True, "8", True), (True, "5", False), (True, "", False)):
+                with self.subTest(ships=ships, after=after):
+                    shipped.unlink(missing_ok=True)
+                    if ships:
+                        shipped.touch()
+                    stub = (
+                        f"main=5\ncindy_main() {{ echo {after}; }}\nkill() {{ echo \"kill $*\"; }}\nsleep() {{ :; }}\n"
+                        "fail() { exit 1; }\n"
+                    )
+                    run = subprocess.run(["bash", "-c", stub + block + "exit 0"], text=True, capture_output=True)
+                    self.assertEqual(run.returncode == 0, passed)
+                    self.assertEqual(run.stdout, "kill -KILL 5\n" if ships else "")
+
     def test_host_release_is_read_from_the_image_runner(self):
         line = next(l for l in boot_test.boot_test_script("host", "global").splitlines() if l.startswith("release=$(sed"))
         digest = "c" * 64
