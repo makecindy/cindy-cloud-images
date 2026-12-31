@@ -82,6 +82,13 @@ class BootTestScriptTest(unittest.TestCase):
                     run = subprocess.run(["bash", "-c", stub + check + block + "exit 0"], text=True, capture_output=True)
                     self.assertEqual(run.returncode == 0, passed)
                     self.assertEqual(run.stdout, "kill -KILL 5\n" if ships else "")
+            shipped.touch()
+            stub = (
+                "main=5\ncindy_main() { echo 8; }\nkill() { return 1; }\npgrep() { :; }\nsleep() { :; }\n"
+                "fail() { echo \"$*\"; exit 1; }\n"
+            )
+            run = subprocess.run(["bash", "-c", stub + check + block + "exit 0"], text=True, capture_output=True)
+            self.assertEqual((run.returncode, run.stdout), (1, "Cindy stopped by itself before the test could stop it\n"))
 
     def test_host_release_is_read_from_the_image_runner(self):
         line = next(l for l in boot_test.boot_test_script("host", "global").splitlines() if l.startswith("release=$(sed"))
