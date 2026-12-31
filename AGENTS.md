@@ -37,4 +37,4 @@
 - GitHub 仓库已开启网页提交自动 DCO 签名（`web_commit_signoff_required`）。
 - 不强推 `main`。改写已推送分支的历史（含 `--force-with-lease`）需要用户针对该分支的明确同意。
 - DCO 配置在 [`.github/dco.yml`](.github/dco.yml)，只有默认分支上的那份生效。
-- GitHub 上的 `main-pr-first` 规则集保护 `main`：不能删除、不能强推，必须经 PR 合并，需至少 1 名 [CODEOWNERS](.github/CODEOWNERS) 批准（推送新提交后旧批准自动作废），评审讨论须全部解决，`DCO` 与 `check`（`make test`）两项检查必须通过。合并后自动删除分支。调整这些设置先问用户，并同步更新本节和贡献指南。
+- GitHub 上的 `main-pr-first` 规则集保护 `main`：不能删除、不能强推，必须经 PR 合并，需至少 1 名 [CODEOWNERS](.github/CODEOWNERS) 批准（推送新提交后旧批准自动作废），评审讨论须全部解决，`DCO` 与 `check`（`make test`）两项检查必须通过；仓库管理员（Repository Admin）仅允许通过 PR 绕过（`pull_request` 模式，可合并自己提交的 PR，仍不能直推、强推或删除 `main`）。合并后自动删除分支。调整这些设置先问用户，并同步更新本节和贡献指南。

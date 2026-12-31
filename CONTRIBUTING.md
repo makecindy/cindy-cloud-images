@@ -31,7 +31,7 @@ Never commit credentials, tenant configuration, private image identifiers, guest
 3. If the change affects what a built image does — installers, first-boot or activation scripts, sealing, the SSH gate — also build an image on a disposable machine and cold-boot it for every edition the image supports (`cn` and `global`), following the [Cindy readiness checklist](docs/cindy-readiness.md). State in the pull request what you ran and what you did not.
 4. Open the pull request with the [template](.github/PULL_REQUEST_TEMPLATE.md) and review the full diff before asking for review.
 
-Changes to `main` go through pull requests: `main` is protected against deletion and force pushes, requires an approving review from [CODEOWNERS](.github/CODEOWNERS) (dismissed on new pushes), requires all review threads to be resolved, and requires the `DCO` and `check` (`make test`) checks to pass before merging.
+Changes to `main` go through pull requests: `main` is protected against deletion and force pushes, requires an approving review from [CODEOWNERS](.github/CODEOWNERS) (dismissed on new pushes), requires all review threads to be resolved, and requires the `DCO` and `check` (`make test`) checks to pass before merging. Repository administrators have pull-request-only bypass on `main-pr-first` (so they can merge their own pull requests, while direct pushes, force pushes, and branch deletion remain blocked).
 
 ## Sign your commits (DCO)
 
