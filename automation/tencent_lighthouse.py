@@ -52,6 +52,17 @@ REPO_REF_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 INSTANCE_ID_RE = re.compile(r"^lhins-[a-z0-9]+$")
 FORBIDDEN_USER_TAGS = {"DesktopEntitlement", "CindyOrder"}
 UNFINISHED_TAT_STATES = {"PENDING", "DELIVERING", "DELIVER_DELAYED", "RUNNING", "CANCELLING"}
+# TAT keeps only the first 24 KiB of a command's output. A failed build says why at the end, so that is sent instead.
+TAT_OUTPUT_BYTES = 20 * 1024
+# In memory, so nothing of it gets into an image.
+TAT_WORK_DIR = "/run/cindy-tat"
+TAT_SCRIPT_END = "CINDY_TAT_SCRIPT_END"
+# APT and dpkg print several of these for every package, also after the one that failed.
+APT_PROGRESS_RE = (
+    r"^(Get:[0-9]|Selecting previously unselected package |\(Reading database |Preparing to unpack "
+    r"|Unpacking |Setting up |Processing triggers for |Created symlink |Creating config file "
+    r"|update-alternatives: (using|warning: skip creation) |Generating locales |Generation complete\.)"
+)
 
 
 class TencentApiError(RuntimeError):
@@ -315,6 +326,29 @@ def _decode_tat_output(raw):
         return str(raw)
 
 
+def _with_output_tail(script, timeout_seconds, work_dir=TAT_WORK_DIR):
+    """Wraps a Bash script so that TAT gets the end of its output, without APT's progress, and its exit code.
+
+    The time limit is enforced here: a command that TAT itself stops could not hand out its output anymore."""
+    if TAT_SCRIPT_END in script:
+        raise ValueError(f"The script must not contain {TAT_SCRIPT_END}")
+    work = shlex.quote(str(work_dir))
+    return f"""#!/bin/bash
+mkdir -p -m 700 {work}
+cat >{work}/script <<'{TAT_SCRIPT_END}'
+{script}
+{TAT_SCRIPT_END}
+timeout --kill-after=30 {timeout_seconds} bash {work}/script >{work}/output.log 2>&1
+status=$?
+case $status in
+  124) echo 'cindy-tat: stopped at the time limit of {timeout_seconds}s' >>{work}/output.log ;;
+  137) echo 'cindy-tat: killed, by the time limit of {timeout_seconds}s or for lack of memory' >>{work}/output.log ;;
+esac
+grep -avE {shlex.quote(APT_PROGRESS_RE)} {work}/output.log | tail -c {TAT_OUTPUT_BYTES}
+exit $status
+"""
+
+
 def _run_tat_command(
     client,
     instance_id,
@@ -325,10 +359,42 @@ def _run_tat_command(
     poll_interval=10,
     sleep=time.sleep,
     monotonic=time.monotonic,
+    log=print,
 ):
-    content_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    """Runs a Bash script as root and returns its result, with the end of its output.
+
+    Right after a reset TAT can accept a command and then fail to deliver it, because the agent is still
+    starting. Such a command never ran, so it is sent again while the agent may still need to come up."""
     deadline = monotonic() + agent_wait_seconds
-    invocation_id = None
+    while True:
+        invocation_id = _send_tat_command(
+            client, instance_id, command_name, script, timeout_seconds,
+            agent_wait_seconds, deadline, poll_interval, sleep, monotonic,
+        )
+        task = _wait_for_tat_task(
+            client, instance_id, invocation_id, timeout_seconds, poll_interval, sleep, monotonic
+        )
+        status = task.get("TaskStatus", "")
+        result = task.get("TaskResult") or {}
+        started = task.get("StartTime") or result.get("ExecStartTime")
+        if status == "DELIVER_FAILED" and not started and monotonic() < deadline:
+            log(f"[tencent] TAT could not deliver {command_name} ({invocation_id}) to {instance_id}; sending it again...")
+            sleep(poll_interval)
+            continue
+        return {
+            "invocation_id": invocation_id,
+            "status": status,
+            "exit_code": result.get("ExitCode"),
+            "output": _decode_tat_output(result.get("Output", "")),
+        }
+
+
+def _send_tat_command(
+    client, instance_id, command_name, script, timeout_seconds,
+    agent_wait_seconds, deadline, poll_interval, sleep, monotonic,
+):
+    content = _with_output_tail(script, timeout_seconds)
+    content_b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
     while True:
         try:
             resp = client.call(
@@ -340,14 +406,15 @@ def _run_tat_command(
                     "CommandType": "SHELL",
                     "CommandName": command_name,
                     "Username": "root",
-                    "Timeout": timeout_seconds,
+                    # Later than the script's own limit, which leaves it time to print its output.
+                    "Timeout": timeout_seconds + 60,
                     "SaveCommand": False,
                 },
             )
             invocation_id = resp.get("InvocationId")
             if not invocation_id:
                 raise RuntimeError("TAT RunCommand returned no InvocationId")
-            break
+            return invocation_id
         except TencentApiError as error:
             if error.code.startswith(("UnauthorizedOperation", "AuthFailure")):
                 raise
@@ -357,7 +424,9 @@ def _run_tat_command(
                 ) from error
             sleep(poll_interval)
 
-    task_deadline = monotonic() + timeout_seconds + 120
+
+def _wait_for_tat_task(client, instance_id, invocation_id, timeout_seconds, poll_interval, sleep, monotonic):
+    task_deadline = monotonic() + timeout_seconds + 180
     while True:
         resp = client.call(
             "tat",
@@ -372,19 +441,8 @@ def _run_tat_command(
             },
         )
         tasks = resp.get("InvocationTaskSet") or []
-        if tasks:
-            task = tasks[0]
-            status = task.get("TaskStatus", "")
-            if status not in UNFINISHED_TAT_STATES:
-                result = task.get("TaskResult") or {}
-                output = _decode_tat_output(result.get("Output", ""))
-                exit_code = result.get("ExitCode")
-                return {
-                    "invocation_id": invocation_id,
-                    "status": status,
-                    "exit_code": exit_code,
-                    "output": output,
-                }
+        if tasks and tasks[0].get("TaskStatus", "") not in UNFINISHED_TAT_STATES:
+            return tasks[0]
         if monotonic() >= task_deadline:
             raise TimeoutError(f"TAT invocation {invocation_id} timed out after {timeout_seconds}s")
         sleep(poll_interval)
@@ -452,12 +510,13 @@ def _boot_test(api, instance_id, blueprint_id, runtime, poll_interval, sleep, mo
             poll_interval=poll_interval,
             sleep=sleep,
             monotonic=monotonic,
+            log=log,
         )
         if result["status"] != "SUCCESS" or result["exit_code"] != 0:
             raise RuntimeError(
                 f"Boot test of {blueprint_id} failed for {region} "
                 f"(status={result['status']} exit={result['exit_code']}); it stays off sale:\n"
-                f"{result['output'][-4000:]}"
+                f"{result['output']}"
             )
 
 
@@ -619,12 +678,12 @@ def build_tencent_image(
         poll_interval=poll_interval,
         sleep=sleep,
         monotonic=monotonic,
+        log=log,
     )
     if tat_res["status"] != "SUCCESS" or tat_res["exit_code"] != 0:
-        tail = tat_res["output"][-4000:]
         raise RuntimeError(
             f"Builder preparation failed on {instance_id} "
-            f"(status={tat_res['status']} exit={tat_res['exit_code']}):\n{tail}"
+            f"(status={tat_res['status']} exit={tat_res['exit_code']}):\n{tat_res['output']}"
         )
 
     log(f"[tencent/{pair.runtime}] Rebooting {instance_id} to trigger next-boot seal & poweroff...")
@@ -653,6 +712,7 @@ def build_tencent_image(
                 poll_interval=poll_interval,
                 sleep=sleep,
                 monotonic=monotonic,
+                log=log,
             )
             if probe["exit_code"] == 42:
                 raise RuntimeError(f"Next-boot seal refused image on {instance_id}:\n{probe['output'].strip()}")
