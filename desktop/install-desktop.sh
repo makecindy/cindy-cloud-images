@@ -316,9 +316,26 @@ stop_keyring() {
   return 1
 }
 
+# The session starts Cindy once. Cindy's release brings a user service that starts it again whenever it
+# stops, and goes back to the previous release when a new one never starts. Cindy sets it up itself;
+# doing it here as well covers a release that fails on its very first start. Older releases have none.
+start_keepalive() {
+  local region prefix keepalive
+  [[ ! -e /usr/local/lib/cindy-cloud-desktop/system-package ]] || return 0
+  region=$(/usr/local/lib/cindy-cloud/region 2>/dev/null) || return 0
+  prefix="$HOME/.local/opt/cindy-$region"
+  keepalive="$prefix/current/resources/linux/cloud-keepalive.sh"
+  [[ -f $keepalive ]] || return 0
+  timeout -k 2s 30s bash "$keepalive" --install "$prefix" >/dev/null 2>&1 ||
+    echo 'cindy-cloud-desktop: the Cindy keepalive service is not set up' >&2
+}
+
 for delay in 0 2 4 8; do
   if (( delay )); then sleep "$delay"; fi
-  if { (( ! delay )) || stop_keyring; } && unlock_keyring; then exec startxfce4; fi
+  if { (( ! delay )) || stop_keyring; } && unlock_keyring; then
+    start_keepalive
+    exec startxfce4
+  fi
   printf 'cindy-cloud-desktop: keyring check failed (%s)\n' "$keyring_error" >&2
 done
 echo 'cindy-cloud-desktop: keyring not ready after four attempts' >&2

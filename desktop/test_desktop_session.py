@@ -96,9 +96,9 @@ echo start >> "$HOME/calls"
         script.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         script.chmod(0o755)
 
-    def session(self, expected=0, errors=None):
+    def session(self, expected=0, errors=None, script=SESSION):
         result = subprocess.run(
-            ["bash", "-c", SESSION],
+            ["bash", "-c", script],
             env={"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"},
             capture_output=True, timeout=30,
         )
@@ -122,6 +122,30 @@ echo start >> "$HOME/calls"
         self.assertEqual(calls, ["unlock", "delay 2", *self.STOPPED, "unlock", "check", "start"])
         self.assertEqual(self.unlock.stat().st_ino, previous.st_ino)
         self.assertEqual(self.unlock.stat().st_mtime_ns, previous.st_mtime_ns)
+
+    def test_cindy_keepalive_is_set_up_from_the_provisioned_release(self):
+        prefix = self.home / ".local/opt/cindy-global"
+        script = prefix / "current/resources/linux/cloud-keepalive.sh"
+        region = self.home / "region"
+        session = SESSION.replace("/usr/local/lib/cindy-cloud/region", str(region))
+        self.assertNotEqual(session, SESSION)
+        warning = ["cindy-cloud-desktop: the Cindy keepalive service is not set up"]
+        installed = f"keepalive --install {prefix}"
+        for name, answer, keepalive, calls, errors in (
+            ("an older release", "echo global", None, [], []),
+            ("an invalid region", "exit 1", "exit 0", [], []),
+            ("a release with the service", "echo global", "exit 0", [installed], []),
+            ("a failure never holds the desktop back", "echo global", "exit 1", [installed], warning),
+        ):
+            with self.subTest(name):
+                self.calls.write_text("")
+                region.write_text(f"#!/bin/sh\n{answer}\n")
+                region.chmod(0o755)
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.unlink(missing_ok=True)
+                if keepalive:
+                    script.write_text(f'echo "keepalive $*" >> "$HOME/calls"\necho untrusted-detail >&2\n{keepalive}\n')
+                self.assertEqual(self.session(errors=errors, script=session), ["unlock", "check", *calls, "start"])
 
     # What a retry does before it unlocks again, when the old daemon is gone at once.
     STOPPED = ["stop-units", "kill -TERM"]

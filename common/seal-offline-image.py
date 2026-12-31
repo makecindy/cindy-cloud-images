@@ -248,6 +248,7 @@ def seal(root):
         ".config/CindyDev",
         ".config/CindyGlobal",
         ".config/google-chrome",
+        ".config/systemd/user/cindy-keepalive.service",
         ".cache/google-chrome",
         ".pki/nssdb",
         ".mozilla/firefox",
