@@ -133,7 +133,7 @@ stays_up 72 || fail 'Cindy or the desktop session did not stay up'
 # Nobody can open Cindy on a cloud desktop, so it must come back by itself. Older releases cannot do that.
 if [[ -f /home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh ]]; then
   stopped=$main
-  kill -KILL "$stopped"
+  kill -KILL "$stopped" || fail 'Cindy stopped by itself before the test could stop it'
   stays_up 72 "$stopped" || fail 'Cindy did not come back and stay up after it stopped'
 fi
 """
