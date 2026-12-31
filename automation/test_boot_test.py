@@ -31,10 +31,10 @@ class BootTestScriptTest(unittest.TestCase):
     def test_a_restarting_or_silent_program_does_not_pass(self):
         # Cindy counts only while one main process stays; the Host must answer for its own region.
         script = boot_test.boot_test_script("desktop", "cn")
-        loop = script[script.index("main= up=0"):script.index("(( up == 12 )) || fail")]
+        check = script[script.index("stays_up() {"):script.index("stays_up 72 ||")]
         for pids, passed in (("5", True), ("$RANDOM$RANDOM", False), ("", False)):
             stub = f"cindy_main() {{ echo {pids}; }}\npgrep() {{ :; }}\nsleep() {{ :; }}\n"
-            run = subprocess.run(["bash", "-c", stub + loop + "(( up == 12 ))"])
+            run = subprocess.run(["bash", "-c", stub + check + "stays_up 72"])
             self.assertEqual(run.returncode == 0, passed)
 
         script = boot_test.boot_test_script("host", "global")
@@ -49,25 +49,37 @@ class BootTestScriptTest(unittest.TestCase):
             run = subprocess.run(["bash", "-c", stub + loop + "[[ -n $serving ]]"])
             self.assertEqual(run.returncode == 0, passed, status)
 
-    def test_cindy_must_come_back_after_it_stopped(self):
+    def test_cindy_must_come_back_and_stay_after_it_stopped(self):
         script = boot_test.boot_test_script("desktop", "cn")
+        check = script[script.index("stays_up() {"):script.index("stays_up 72 ||")]
         start = script.index("if [[ -f /home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh ]]")
         block = script[start:script.index("\nfi\n", start) + 4]
         with tempfile.TemporaryDirectory() as work:
-            shipped = Path(work, "cloud-keepalive.sh")
+            shipped, checks = Path(work, "cloud-keepalive.sh"), Path(work, "checks")
             block = block.replace(
                 "/home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh", str(shipped)
             )
-            for ships, after, passed in ((False, "", True), (True, "8", True), (True, "5", False), (True, "", False)):
-                with self.subTest(ships=ships, after=after):
+            # `after` is the main process found by check number $n after the test stopped process 5.
+            for name, ships, after, passed in (
+                ("release without a keepalive", False, "echo", True),
+                ("comes back", True, "(( n < 20 )) || echo 8", True),
+                ("comes back at the last moment", True, "(( n < 60 )) || echo 8", True),
+                ("never stopped", True, "echo 5", False),
+                ("never comes back", True, "echo", False),
+                ("comes back and disappears", True, "(( n > 10 )) || echo 8", False),
+                ("keeps crashing", True, "echo $((n / 5 + 10))", False),
+                ("crashes once, then stays", True, "if (( n < 5 )); then echo 8; elif (( n > 9 )); then echo 9; fi", True),
+            ):
+                with self.subTest(name):
                     shipped.unlink(missing_ok=True)
+                    checks.write_text("")
                     if ships:
                         shipped.touch()
                     stub = (
-                        f"main=5\ncindy_main() {{ echo {after}; }}\nkill() {{ echo \"kill $*\"; }}\nsleep() {{ :; }}\n"
-                        "fail() { exit 1; }\n"
+                        f"main=5\ncindy_main() {{ local n; echo >>'{checks}'; n=$(wc -l <'{checks}'); {after}; }}\n"
+                        "kill() { echo \"kill $*\"; }\npgrep() { :; }\nsleep() { :; }\nfail() { exit 1; }\n"
                     )
-                    run = subprocess.run(["bash", "-c", stub + block + "exit 0"], text=True, capture_output=True)
+                    run = subprocess.run(["bash", "-c", stub + check + block + "exit 0"], text=True, capture_output=True)
                     self.assertEqual(run.returncode == 0, passed)
                     self.assertEqual(run.stdout, "kill -KILL 5\n" if ships else "")
 
