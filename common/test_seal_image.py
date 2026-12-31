@@ -143,6 +143,7 @@ class SealImageTest(unittest.TestCase):
             for name in (
                 ".config/CindyGlobal/auto-update-settings.json",
                 ".config/CindyDev/auto-update-settings.json",
+                ".config/CindyGlobal/managed-engine-root.json",
                 ".config/google-chrome/Default/History",
                 ".config/systemd/user/cindy-keepalive.service",
                 ".cache/google-chrome/Default/Cache_Data/index",

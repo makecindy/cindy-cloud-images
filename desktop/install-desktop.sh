@@ -551,15 +551,19 @@ else
   install -m 644 -- "$entry" "$shared/cindy.desktop"
   "${as_ubuntu[@]}" bash -c 'umask 077 && mkdir -p "$1/.config/autostart" &&
     install -m 644 -- "$2" "$1/.config/autostart/cindy.desktop"' _ "$home" "$entry"
-  # Nobody sits at a cloud desktop to restart Cindy after an update, so the first boot turns on
-  # installing updates while idle. Written only when absent: the user's own choice always stays.
+  # Nobody sits at a cloud desktop, and nobody can connect before Cindy has linked the device. The
+  # first boot turns on installing updates while idle and answers Cindy's first-launch question about
+  # the Claude Code and Codex folder with the default one; an open dialog would keep the device from
+  # linking. Each file is written only when absent: the user's own choice always stays.
   case ${build[3]} in
     cn) user_data=Cindy ;;
     global) user_data=CindyGlobal ;;
   esac
   runuser -u ubuntu -- bash -c 'umask 077 && set -C && cd "$2" && mkdir -p ".config/$1" &&
     { [[ -e ".config/$1/auto-update-settings.json" ]] ||
-      printf "%s\n" "{\"autoRelaunchOnIdle\": true}" > ".config/$1/auto-update-settings.json"; }' _ "$user_data" "$home"
+      printf "%s\n" "{\"autoRelaunchOnIdle\": true}" > ".config/$1/auto-update-settings.json"; } &&
+    { [[ -e ".config/$1/managed-engine-root.json" ]] ||
+      printf "%s\n" "{\"root\": \"\"}" > ".config/$1/managed-engine-root.json"; }' _ "$user_data" "$home"
   # A refused activation marked the first boot finished. The first region selection after it must
   # still install the newest release.
   [[ -e $state/region.selected ]] || rm -f -- "$state/update.done"
