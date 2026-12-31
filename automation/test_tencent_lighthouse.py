@@ -1,4 +1,8 @@
 import base64
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -383,6 +387,113 @@ class TencentLighthouseTest(unittest.TestCase):
                 log=lambda *_: None,
             )
         self.assertIn("enrollment file left behind", str(ctx.exception))
+
+    def _run_tat(self, tasks, **options):
+        """Runs one command; every send gets the next of the given tasks as its outcome, the last one repeatedly."""
+        clock = _Clock()
+        sent, logged = [], []
+
+        def handler(action, params, inst):
+            if action == "RunCommand":
+                sent.append(params)
+                return {"InvocationId": f"inv-{len(sent)}"}
+            if action == "DescribeInvocationTasks":
+                clock.t += 65
+                return {"InvocationTaskSet": [tasks[min(len(sent), len(tasks)) - 1]]}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        result = tl._run_tat_command(
+            _FakeTencentClient(handler), "lhins-builder01", "cindy-boot-test-host", "true", 600,
+            sleep=clock.sleep, monotonic=clock.now, log=logged.append, **options,
+        )
+        return result, sent, logged
+
+    def test_a_command_tat_did_not_deliver_is_sent_again(self):
+        passed = {"TaskStatus": "SUCCESS", "TaskResult": {"ExitCode": 0, "Output": base64.b64encode(b"ok").decode()}}
+        # What TAT answered right after a reset: an exit code of 0, but the command never started.
+        undelivered = {"TaskStatus": "DELIVER_FAILED", "StartTime": None, "TaskResult": {"ExitCode": 0, "Output": ""}}
+        result, sent, logged = self._run_tat([undelivered, undelivered, passed])
+        self.assertEqual((result["status"], result["output"], result["invocation_id"]), ("SUCCESS", "ok", "inv-3"))
+        self.assertEqual(sent, [sent[0]] * 3)
+        self.assertEqual(len(logged), 2)
+        self.assertIn("inv-1", logged[0])
+
+    def test_an_undelivered_command_fails_once_the_agent_had_time_to_start(self):
+        undelivered = {"TaskStatus": "DELIVER_FAILED", "StartTime": None, "TaskResult": {"ExitCode": 0, "Output": ""}}
+        result, sent, _ = self._run_tat([undelivered], agent_wait_seconds=300)
+        self.assertEqual(result["status"], "DELIVER_FAILED")
+        self.assertEqual(len(sent), 5)
+
+    def test_a_command_that_may_have_run_is_never_sent_again(self):
+        started = "2026-12-31T02:32:40Z"
+        for task in (
+            {"TaskStatus": "DELIVER_FAILED", "StartTime": started, "TaskResult": {"ExitCode": 0}},
+            {"TaskStatus": "DELIVER_FAILED", "TaskResult": {"ExitCode": 0, "ExecStartTime": started}},
+            {"TaskStatus": "FAILED", "TaskResult": {"ExitCode": 1}},
+            {"TaskStatus": "START_FAILED", "TaskResult": {"ExitCode": 0}},
+            {"TaskStatus": "TIMEOUT", "TaskResult": {"ExitCode": 0}},
+            {"TaskStatus": "TASK_TIMEOUT", "TaskResult": {"ExitCode": 0}},
+        ):
+            with self.subTest(task=task):
+                result, sent, logged = self._run_tat([task])
+                self.assertEqual(result["status"], task["TaskStatus"])
+                self.assertEqual((len(sent), logged), (1, []))
+
+    def test_tat_stops_a_command_only_after_the_commands_own_time_limit(self):
+        _, sent, _ = self._run_tat([{"TaskStatus": "SUCCESS", "TaskResult": {"ExitCode": 0}}])
+        script = base64.b64decode(sent[0]["Content"]).decode()
+        self.assertIn("timeout --kill-after=30 600 bash ", script)
+        self.assertGreater(sent[0]["Timeout"], 600 + 30)
+
+    def _run_wrapped(self, script, timeout_seconds=60):
+        if not shutil.which("timeout"):
+            self.skipTest("needs coreutils' timeout, which the builder's Ubuntu has")
+        with tempfile.TemporaryDirectory() as temporary:
+            wrapped = tl._with_output_tail(script, timeout_seconds, work_dir=Path(temporary) / "a work dir")
+            return subprocess.run(["bash", "-c", wrapped], capture_output=True, timeout=120)
+
+    def test_the_reason_of_a_failed_build_survives_the_output_limit(self):
+        # dpkg reports the package that failed, goes on with hundreds of others, and only then gives up.
+        result = self._run_wrapped(
+            "for i in $(seq 3000); do echo \"Get:$i http://mirror/ubuntu noble/main amd64 package-$i [1 kB]\"; done\n"
+            "echo 'dpkg: error processing package firefox (--configure):' >&2\n"
+            "echo ' installed firefox package post-installation script subprocess returned error exit status 1' >&2\n"
+            "for i in $(seq 3000); do echo \"Setting up package-$i (1.0-1) ...\"; done\n"
+            "echo 'E: Sub-process /usr/bin/dpkg returned an error code (1)' >&2\n"
+            "exit 100\n"
+        )
+        self.assertEqual(result.returncode, 100)
+        self.assertEqual(
+            result.stdout.decode().splitlines(),
+            [
+                "dpkg: error processing package firefox (--configure):",
+                " installed firefox package post-installation script subprocess returned error exit status 1",
+                "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+            ],
+        )
+
+    def test_only_the_end_of_a_long_output_is_returned(self):
+        result = self._run_wrapped("for i in $(seq 9000); do echo \"line $i\"; done\nprintf 'last \\377 line\\n'\nexit 3\n")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(len(result.stdout), tl.TAT_OUTPUT_BYTES)
+        self.assertLess(tl.TAT_OUTPUT_BYTES, 24 * 1024)
+        self.assertTrue(result.stdout.endswith(b"line 9000\nlast \xff line\n"))
+
+    def test_a_quiet_success_stays_a_success(self):
+        result = self._run_wrapped("true")
+        self.assertEqual((result.returncode, result.stdout), (0, b""))
+
+    def test_a_command_stopped_at_its_time_limit_still_hands_out_its_output(self):
+        result = self._run_wrapped("echo 'waiting for the snap store'\nexec sleep 30\n", timeout_seconds=1)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(
+            result.stdout.decode().splitlines(),
+            ["waiting for the snap store", "cindy-tat: stopped at the time limit of 1s"],
+        )
+
+    def test_a_script_that_would_end_its_own_quoting_is_refused(self):
+        with self.assertRaises(ValueError):
+            tl._with_output_tail(f"echo\n{tl.TAT_SCRIPT_END}\nreboot\n", 60)
 
 
 if __name__ == "__main__":
