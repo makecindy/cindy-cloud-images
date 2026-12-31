@@ -23,9 +23,9 @@ TESTED_TAG_KEY = "CindyBootTest"
 TESTED_TAG_VALUE = "passed"
 
 # The desktop's first boot may spend up to 20 minutes installing the newest Cindy, and Cindy gets 5 minutes to
-# come back after the test stopped it. The Host reads its programs from a disk that is still being filled from
+# come back after the test stopped it, then has to stay for one. The Host reads its programs from a disk that is still being filled from
 # the image.
-TEST_TIMEOUTS = {"host": 1500, "desktop": 2400}
+TEST_TIMEOUTS = {"host": 1500, "desktop": 2460}
 
 # How a Lightsail machine whose test failed answers: this line, then the end of the test's output, to whoever
 # connects. Port 22 is the one port open on it, in Lightsail and in the image's own firewall.
@@ -114,26 +114,27 @@ cindy_main() {
     return
   done
 }
-main= up=0
-for _ in $(seq 72); do
-  now=$(cindy_main)
-  if [[ -n $now && $now == "$main" ]] && pgrep -u ubuntu -x xfce4-session >/dev/null; then up=$((up + 1)); else up=0; fi
-  main=$now
-  (( up == 12 )) && break
-  sleep 5
-done
-(( up == 12 )) || fail 'Cindy or the desktop session did not stay up'
+# Checks every 5 seconds, $1 times at most, until one main process other than $2 has stayed with the session for a minute.
+main=
+stays_up() {
+  local now up=0
+  main=
+  for _ in $(seq "$1"); do
+    now=$(cindy_main)
+    if [[ -n $now && $now == "$main" && $now != "${2:-}" ]] && pgrep -u ubuntu -x xfce4-session >/dev/null
+    then up=$((up + 1)); else up=0; fi
+    main=$now
+    (( up == 12 )) && return
+    sleep 5
+  done
+  return 1
+}
+stays_up 72 || fail 'Cindy or the desktop session did not stay up'
 # Nobody can open Cindy on a cloud desktop, so it must come back by itself. Older releases cannot do that.
 if [[ -f /home/ubuntu/.local/opt/cindy-$region/current/resources/linux/cloud-keepalive.sh ]]; then
   stopped=$main
   kill -KILL "$stopped"
-  back=
-  for _ in $(seq 60); do
-    sleep 5
-    main=$(cindy_main)
-    if [[ -n $main && $main != "$stopped" ]]; then back=1; break; fi
-  done
-  [[ -n $back ]] || fail 'Cindy did not come back after it stopped'
+  stays_up 72 "$stopped" || fail 'Cindy did not come back and stay up after it stopped'
 fi
 """
 
