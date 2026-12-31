@@ -488,6 +488,8 @@ class UpdateHostTest(unittest.TestCase):
             ({**ready, "remote": "offline"}, "not-ready"),
             ({**ready, "runtime": "blocked"}, "not-ready"),
             ({**ready, "busy": "unknown"}, "busy"),
+            # A release before 0.1.166 cannot say whether it runs a task.
+            ({**ready, "busy": None}, "not-ready"),
             # What a signed-out Host, or one whose keyring is locked, really answers.
             ({"runtime": "error", "remote": "offline", "busy": "unknown"}, "not-ready"),
         ]:
@@ -497,13 +499,27 @@ class UpdateHostTest(unittest.TestCase):
                 self.assertEqual((status, report["result"]), (updater.EXIT[result], result))
                 self.assertEqual(report["from"]["version"], "0.1.146")
         self.assert_left_alone()
-        # A release before 0.1.166 cannot say whether it is busy: its processes decide.
-        self.system.report = {**ready, "busy": None}
-        self.assertEqual(self.run_update("--unattended")[1]["result"], "updated")
 
     def test_owner_update_does_not_need_the_host_to_answer(self):
         self.system.report = None
         self.assertEqual(self.run_update()[1]["result"], "updated")
+
+    def test_owner_updates_a_release_that_cannot_say_whether_it_is_busy(self):
+        self.system.report["busy"] = None
+        self.assertEqual(self.run_update()[1]["result"], "updated")
+
+    def test_host_that_stops_saying_it_is_idle_during_the_download_is_left_running(self):
+        asked = []
+
+        def on_report():
+            asked.append(1)
+            self.system.report["busy"] = None if len(asked) > 1 else False
+
+        self.system.on_report = on_report
+        status, report = self.run_update("--unattended")
+        self.assertEqual((status, report["result"], len(asked)), (8, "not-ready", 2))
+        self.assertFalse(self.system.ran("systemctl", "--user", "stop", "cindy-cloud-host.service"))
+        self.assertEqual(self.unit(), OLD_UNIT)
 
     def test_task_started_during_the_download_keeps_the_host_running(self):
         asked = []
@@ -705,13 +721,18 @@ class UpdateHostTest(unittest.TestCase):
 class HostReportTest(unittest.TestCase):
     """HOST_REPORT against a local server that answers like the Host's own API."""
 
-    def ask(self, activity, base_url=None, remote="online"):
+    def ask(self, activity, base_url=None, remote="online", redirect=None):
+        """`redirect` is (path, status, target): what the Host answers there instead."""
         seen = []
 
         class Host(BaseHTTPRequestHandler):
             def answer(self, status, body):
                 data = json.dumps(body).encode()
-                self.send_response(status)
+                if redirect and self.path == redirect[0]:
+                    self.send_response(redirect[1])
+                    self.send_header("location", redirect[2])
+                else:
+                    self.send_response(status)
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -758,6 +779,39 @@ class HostReportTest(unittest.TestCase):
         result, seen = self.ask((200, {"busy": False}), base_url="http://192.0.2.1:80")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((result.stdout, seen), ("", []))
+
+    def test_follows_no_redirect_with_the_token(self):
+        reached = []
+
+        class Elsewhere(BaseHTTPRequestHandler):
+            def do_GET(self):
+                reached.append(self.headers["authorization"])
+                self.send_response(200)
+                self.send_header("content-length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        target = f"http://127.0.0.1:{server.server_port}/"
+        try:
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(code=code):
+                    result, _ = self.ask((200, {"busy": False}), redirect=("/health", code, target))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    result, _ = self.ask((200, {"busy": False}),
+                                         redirect=("/api/relaunch/blocking-activity", code, target))
+                    self.assertEqual(json.loads(result.stdout)["busy"], "unknown")
+            self.assertEqual(reached, [])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class UpdateCommandTest(unittest.TestCase):
