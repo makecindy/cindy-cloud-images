@@ -23,7 +23,8 @@ to the release and data saved by the last update.
 
 With --unattended nobody asked for the update, so it only goes ahead when the Host itself answers that it is
 online and idle. A Host that is signed out or offline is left alone (`not-ready`): it could not prove the new
-release healthy, which needs Device Link, and would be put back for nothing.
+release healthy, which needs Device Link, and would be put back for nothing. So is a release before 0.1.166, which
+cannot say whether it runs a task: someone has to ask for its next update.
 
 Apart from the Host, every run except --rollback also installs (or refreshes) the CPU, memory and disk reports
 (common/cloud_metrics.py) and writes the deployment's --metrics-config, whatever became of the Host update: they
@@ -91,7 +92,7 @@ EXIT = {
     "rolled-back": 5,   # the new release failed; the previous release and data are back
     "failed": 6,        # the previous release did not come back either; needs a person
     "in-progress": 7,   # another update holds the lock
-    "not-ready": 8,     # --unattended only: the Host is not online or does not answer; nothing changed
+    "not-ready": 8,     # --unattended only: the Host is not online or cannot say it is idle; nothing changed
 }
 
 # Asks the running Host about itself over its own loopback API, run as the service user who owns the API token.
@@ -106,7 +107,11 @@ if base.scheme != "http" or base.hostname not in ("127.0.0.1", "::1"):
     raise SystemExit("The Host endpoint is not local")
 headers = {"authorization": "Bearer " + (profile / "host-api-token").read_text().strip(),
            "x-cindy-host-instance": str(endpoint.get("instanceId") or ""), "content-type": "application/json"}
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class Direct(urllib.request.HTTPRedirectHandler):
+    # Follows no redirect: the request would take the token along, even off this machine.
+    def redirect_request(self, *args):
+        return None
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Direct)
 def ask(path, body=None):
     request = urllib.request.Request(f"http://{base.netloc}{path}", data=body, headers=headers)
     with opener.open(request, timeout=20) as response:
@@ -306,7 +311,11 @@ def refuse_if_busy(m, force, edition, unattended=False, origin=None):
         # Before the "unknown" below: a Host that is signed out or failed to start cannot say whether it is busy.
         if not (report and report.get("runtime") == "ready" and report.get("remote") == "online"):
             raise Stop("not-ready", "The Host is not online; an unattended update leaves it alone", **known)
-        if report.get("busy") == "unknown":
+        if report.get("busy") is None:
+            # Since 0.1.101 a task's engine may run on another device, with no process here to see.
+            raise Stop("not-ready", "This Host release cannot say whether it runs a task; "
+                                    "an unattended update leaves it alone", **known)
+        if report["busy"] is not False:
             busy = ["unknown"]
     if busy:
         raise Stop("busy", "The Host is running a task; try again when it is idle or force the update",
