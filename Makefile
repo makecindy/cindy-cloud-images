@@ -1,5 +1,6 @@
 .PHONY: test install-dco-hook check-dco
 test:
+	bash -n common/install-dev-tools.sh
 	bash -n desktop/install-desktop.sh
 	bash -n desktop/install-appearance.sh
 	bash -n common/region.sh

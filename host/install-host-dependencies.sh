@@ -19,6 +19,6 @@ apt-get install -y --no-install-recommends \
     libcairo2 libcups2t64 libdbus-1-3 libexpat1 libgbm1 libglib2.0-0t64 \
     libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
     libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
-
 host_dir=$(dirname -- "$0")
+bash "$host_dir/../common/install-dev-tools.sh"
 sh "$host_dir/../common/configure-host-baseline.sh"
